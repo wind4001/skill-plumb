@@ -14,10 +14,10 @@ description: >-
 先运行确定性本地脚本（零依赖，内置正则与结构化链接解析双谓词、实测 `git add -n` 而非 `git check-ignore`）：
 
 ```bash
-node <skill_dir>/scripts/audit_all.mjs <repo_dir> [--pii "敏感值1,敏感值2"] [--out report.json]
+node <skill_dir>/scripts/audit_all.mjs <repo_dir> [--pii "敏感值1,敏感值2"] --out <report.json>
 ```
 
-> 单项复验可直跑 `audit_secrets.mjs`（§1/§1b/§3/§10）、`audit_paths_ports.mjs`（§2/§4/§5/§6/§9）或 `check_links.mjs`（§7）。用户提供手机号/商户名/账号等隐私值时务必传 `--pii`（或 `PRE_PUBLISH_PII`），以穷举长度 ≥4 子串并同时覆核本次新写的测试文件。
+> 单项复验可直跑 `audit_secrets.mjs`（§1/§1b/§3/§10）、`audit_paths_ports.mjs`（§2/§4/§5/§6/§9）或 `check_links.mjs`（§7）。**Windows 严禁用 PowerShell `>` 重定向大 JSON**（会写 UTF-16LE BOM），统一传 `--out <report.json>` 写 UTF-8 全量并在 stdout 打印紧凑摘要；因部分终端会把 `exit 2` 折叠为 `1`，请优先读 JSON 顶层 `exit_code` / `exit_meaning`。用户提供手机号/商户名/账号等隐私值时务必传 `--pii`（或 `PRE_PUBLISH_PII`），以穷举长度 ≥4 子串并同时覆核本次新写的测试文件。
 
 ## 退出码与覆盖纪律
 

@@ -20,7 +20,7 @@
 - **把可重复的客观环境检查下沉为零依赖 `0/1/2` 本地脚本**，`SKILL.md` 只留 1 页判断契约（`<= 150` 行），不再靠模型肉眼猜结果。
 - **两段式路由 `inspect` 治理 50–100+ 技能库**：按域粗筛再减去 `Not for` 惩罚，扫描量砍掉 ~91%，简单改文案直接返回 `NONE`。
 - **用外置 `router_overrides.json` 零侵入修第三方冲突**：不改上游 `SKILL.md` 一个字节，插件升级不丢失。
-- **用 `doctor` / `scaffold` / `gate` 管好全生命周期**：自动适配 Claude Code、Codex、Antigravity、Gemini CLI 与 `.agents/skills`。
+- **用 `doctor` / `scaffold` / `gate` / `stats` 管好全生命周期**：自动适配 Claude Code、Codex、Antigravity、Gemini CLI 与 `.agents/skills`。
 
 ---
 
@@ -118,11 +118,12 @@ Suggested router_overrides.json snippet (zero-invasion fix):
    - `0` = 检查完整跑完且无异常（仍需核对 `calibration` 与 `findings`）。
    - `1` = CLI 参数错误、目标缺失或软链越界（`realpathSync` 校验）。
    - `2` = 发现阻塞项，**或任何覆盖不全**（如离线 `--offline`、无 git 历史、`>512KB` 超大文件、API 截断）。遇到 `exit 2` 严禁宣称“全部干净”。
+   - 探针 JSON 统一将 `exit_code`、`exit_meaning`、`scan_completed` 置顶并支持 UTF-8 `--out <file>` 落盘（`pre-publish-audit` 等大型扫描器同时在 stdout 输出紧凑摘要），避免 PowerShell 5.1 用 `>` 重定向写入 UTF-16LE BOM 或折叠 `exit 2`。
 2. **零侵入 `router_overrides.json` + 拥挤歧义主动上报**：
-   - 第三方插件升级时会覆写全局 `SKILL.md`，因此一律在外部 `router_overrides.json` 中补 `domain`、双语 `aka` 与 `not_for`。
+   - 第三方插件升级时会覆写全局 `SKILL.md`，因此一律在外部 `router_overrides.json` 中补 `domain`、双语 `aka`、`not_for`，以及可选的单 Skill `max_bytes` / `max_lines` 预算覆写。
    - `inspect` 基于 `mtimeMs + size` 指纹自动热刷新；打分时自动剥离 `(use sibling)` 并排除自身 slug 词防止兄弟技能自惩罚；Top-2 分差 <20% 且缺 `Not for` 时置位 `ambiguous: true` 交给 LLM 裁决。
 3. **AI 自助造轮子 + 6 道门禁验收（`scaffold` + `gate`）**：
-   - 不仅人能用，AI Agent 也能直接调 `scaffold` 生成骨架，写完逻辑后自动跑通 `gate`（Frontmatter、篇幅与 `<= 35` 行代码块、断链、本机路径泄露、探针 `--help`/错参退出、`verify_*.mjs` 与路由冒烟）。
+   - 不仅人能用，AI Agent 也能直接调 `scaffold` 生成骨架，写完逻辑后自动跑通 `gate`（Frontmatter、篇幅与 `est_tokens` 预算、`<= 35` 行代码块、断链、本机路径泄露、探针 `--help`/错参退出（支持 `x-probe:` 声明与非阻断 `warnings[]`）、`verify_*.mjs` 与路由冒烟）。
 
 ---
 
@@ -171,6 +172,10 @@ npx skill-plumb sync
 # 5. 生成跨宿主路由规范插件或 AGENTS.md 片段
 npx skill-plumb init-plugin --format plugin --out ./skill-plumb-router
 npx skill-plumb init-plugin --format agents-md --out ./AGENTS.md
+
+# 6. 只读统计本地会话中的技能使用与“不信任税”指标
+npx skill-plumb stats --days 14
+npx skill-plumb stats --adapter auto --json --out stats.json
 ```
 
 * **外置边界覆盖示例**：[templates/router_overrides.example.json](templates/router_overrides.example.json)

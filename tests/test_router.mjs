@@ -321,7 +321,10 @@ try {
     },
   }, null, 2));
 
-  const genCat = buildLiveCatalog({ skillsDirs: [genSkillsDir], noMcp: true, overridesPath: genOvrPath });
+  const genDomPath = path.join(tmp, 'gen-domains.json');
+  fs.writeFileSync(genDomPath, JSON.stringify({ domains: {} }, null, 2));
+
+  const genCat = buildLiveCatalog({ skillsDirs: [genSkillsDir], noMcp: true, overridesPath: genOvrPath, domainsPath: genDomPath });
   assert.ok(buildLiveCatalog.lastMeta.overrideWarnings.some((w) => w.field === 'domain' && /no_such_domain/.test(w.message)));
 
   const novelRes = scoreTwoStage(genCat, '我想写小说');
@@ -335,6 +338,9 @@ try {
   assert.equal(detectDirectNoTool('git status').isDirect, true);
   assert.equal(detectDirectNoTool('git status --short').isDirect, true);
   assert.equal(detectDirectNoTool('git status audit secrets').isDirect, false);
+  assert.equal(detectDirectNoTool('把 README.md 里的拼写错别字改一下').isDirect, true);
+  assert.equal(detectDirectNoTool('改一下首页副标题文案').isDirect, true);
+  assert.equal(detectDirectNoTool('把 README.md 里的硬编码路径和密钥审计一下').isDirect, false);
 
   const immClauses = extractRoutingClauses('Verify evidence. Use immediately before any completion claim, commit, or PR，不用于 early exploration.');
   assert.equal(immClauses.hasUseWhen, true);

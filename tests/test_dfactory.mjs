@@ -8,6 +8,8 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-dfactory-test-with spaces-
 try {
   const skillsOut = path.join(tmp, 'skills');
   fs.mkdirSync(skillsOut, { recursive: true });
+  const emptyDomains = path.join(tmp, 'empty-domains.json');
+  fs.writeFileSync(emptyDomains, JSON.stringify({ domains: {} }, null, 2));
 
   // 1. Dry-run scaffold does not write files
   const dryRes = runScaffold({
@@ -48,6 +50,7 @@ try {
   const gateOut = runGate({
     skillDir,
     skillsDirs: [skillsOut],
+    domainsPath: emptyDomains,
     noMcp: true,
     noSync: true,
   });
@@ -120,6 +123,7 @@ try {
   const liteGate = runGate({
     skillDir: path.join(skillsOut, 'review-discipline'),
     skillsDirs: [skillsOut],
+    domainsPath: emptyDomains,
     noMcp: true,
     noSync: true,
   });
@@ -236,14 +240,96 @@ try {
     skillDir: ovrTarget,
     skillsDirs: [ovrSkillsRoot],
     overridesPath: ovrFile,
+    domainsPath: emptyDomains,
     noMcp: true,
     noSync: true,
   });
   assert.equal(ovrGate.exitCode, 0);
   assert.equal(ovrGate.result.routing_smoke.expected, 'web_media/photo-retouch');
   assert.equal(ovrGate.result.routing_smoke.pass, true);
+  assert.ok(Number.isInteger(ovrGate.result.metrics.est_tokens) && ovrGate.result.metrics.est_tokens > 0);
+  assert.ok(Number.isInteger(ovrGate.result.metrics.chars) && ovrGate.result.metrics.chars > 0);
 
-  console.log('test_dfactory.mjs PASSED (8/8)');
+  // 9. Gate 4 x-probe support, missing/escaping x-probe failure, and non-blocking warnings
+  const xpSkill = path.join(tmp, 'xp-skill');
+  fs.mkdirSync(path.join(xpSkill, 'scripts'), { recursive: true });
+  fs.writeFileSync(
+    path.join(xpSkill, 'SKILL.md'),
+    '---\nname: xp-skill\nx-domain: repo\nx-probe: scripts/custom-entry.js\ndescription: "X-probe check. Use when testing x-probe. Not for database queries."\n---\n'
+  );
+  fs.writeFileSync(
+    path.join(xpSkill, 'scripts', 'custom-entry.js'),
+    'const args = process.argv.slice(2);\nif (args.includes("--help")) { console.log("Usage:"); process.exit(0); }\nif (args.some(a => a.startsWith("-"))) { console.error("bad"); process.exit(1); }\n'
+  );
+  fs.writeFileSync(path.join(xpSkill, 'verify_xp.mjs'), 'console.log("ok");\n');
+  const xpGate = runGate({ skillDir: xpSkill, skipRouting: true, noMcp: true, noSync: true });
+  assert.equal(xpGate.exitCode, 0);
+  assert.deepEqual(xpGate.result.probes_checked.map((p) => p.script), ['scripts/custom-entry.js']);
+  assert.ok(xpGate.result.warnings.some((w) => w.code === 'probe_error_not_json'));
+
+  const missingXpSkill = path.join(tmp, 'missing-xp-skill');
+  fs.mkdirSync(missingXpSkill, { recursive: true });
+  fs.writeFileSync(
+    path.join(missingXpSkill, 'SKILL.md'),
+    '---\nname: missing-xp-skill\nx-domain: repo\nx-probe: scripts/no-such.js\ndescription: "Missing x-probe. Use when testing missing x-probe. Not for database queries."\n---\n'
+  );
+  fs.writeFileSync(path.join(missingXpSkill, 'verify_missing.mjs'), 'console.log("ok");\n');
+  const missingXpGate = runGate({ skillDir: missingXpSkill, skipRouting: true, noMcp: true, noSync: true });
+  assert.equal(missingXpGate.exitCode, 2);
+  assert.ok(missingXpGate.result.failures.some((f) => f.gate === 'probe_cli'));
+
+  const noProbeFull = path.join(tmp, 'no-probe-full');
+  fs.mkdirSync(noProbeFull, { recursive: true });
+  fs.writeFileSync(
+    path.join(noProbeFull, 'SKILL.md'),
+    '---\nname: no-probe-full\nx-domain: repo\ndescription: "Full without probe. Use when testing warning. Not for database queries."\n---\n'
+  );
+  fs.writeFileSync(path.join(noProbeFull, 'verify_noprobes.mjs'), 'console.log("ok");\n');
+  const noProbeGate = runGate({ skillDir: noProbeFull, skipRouting: true, noMcp: true, noSync: true });
+  assert.equal(noProbeGate.exitCode, 0);
+  assert.ok(noProbeGate.result.warnings.some((w) => w.code === 'no_probe_script_checked'));
+
+  // 10. Gate 2 honors per-skill max_bytes & max_lines overrides unless explicit opts override them
+  const ovrBudgetSkill = path.join(tmp, 'ovr-budget-skill');
+  fs.mkdirSync(ovrBudgetSkill, { recursive: true });
+  const lines160 = Array.from({ length: 160 }, (_, i) => `Rule line ${i + 1}.`).join('\n');
+  const cjkPad = '中文说明内容测试。'.repeat(320); // ~8.6KB + 160 lines > 9KB & > 150 lines
+  fs.writeFileSync(
+    path.join(ovrBudgetSkill, 'SKILL.md'),
+    `---\nname: ovr-budget-skill\nx-domain: repo\ndescription: "Budget override test. Use when testing overrides. Not for database queries."\n---\n\n${lines160}\n${cjkPad}\n`
+  );
+  const budgetOvrFile = path.join(tmp, 'budget-ovr.json');
+  fs.writeFileSync(budgetOvrFile, JSON.stringify({
+    overrides: {
+      'ovr-budget-skill': { domain: 'repo', max_lines: 200, max_bytes: 15000 },
+    },
+  }));
+  const strictGate = runGate({ skillDir: ovrBudgetSkill, skipRouting: true, noMcp: true, noSync: true });
+  assert.equal(strictGate.exitCode, 2);
+
+  const relaxedGate = runGate({
+    skillDir: ovrBudgetSkill,
+    overridesPath: budgetOvrFile,
+    skipRouting: true,
+    noMcp: true,
+    noSync: true,
+  });
+  assert.equal(relaxedGate.exitCode, 0);
+  assert.equal(relaxedGate.result.metrics.max_lines, 200);
+  assert.equal(relaxedGate.result.metrics.max_bytes, 15000);
+
+  const explicitCliWins = runGate({
+    skillDir: ovrBudgetSkill,
+    overridesPath: budgetOvrFile,
+    maxLines: 100,
+    skipRouting: true,
+    noMcp: true,
+    noSync: true,
+  });
+  assert.equal(explicitCliWins.exitCode, 2);
+  assert.equal(explicitCliWins.result.metrics.max_lines, 100);
+
+  console.log('test_dfactory.mjs PASSED (10/10)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

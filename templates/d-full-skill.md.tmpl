@@ -12,8 +12,10 @@ description: >-
 Run the zero-dependency probe before making assumptions about environment state:
 
 ```bash
-node {{SKILL_REF_DIR}}/scripts/probe_{{SCRIPT_STEM}}.mjs "<target_path>"
+node {{SKILL_REF_DIR}}/scripts/probe_{{SCRIPT_STEM}}.mjs "<target_path>" --out <report.json>
 ```
+
+> **Windows / large output note**: Prefer `--out <report.json>` (writes UTF-8 JSON without BOM) over shell `>` redirection (PowerShell 5.1 writes UTF-16LE). Always read JSON `exit_code` first, as some shells collapse non-zero exit `2` to `1`.
 
 | Exit Code | `exit_meaning` | Next Action |
 |---:|---|---|

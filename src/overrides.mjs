@@ -32,6 +32,17 @@ function normalizeStringArrayField(skillName, field, rawVal, warnings) {
   return [];
 }
 
+function normalizePositiveIntField(skillName, field, rawVal, warnings) {
+  if (rawVal === undefined || rawVal === null) return null;
+  if (Number.isInteger(rawVal) && rawVal > 0) return rawVal;
+  warnings.push({
+    skill: skillName,
+    field,
+    message: `Field "${field}" must be a positive integer (got ${JSON.stringify(rawVal)}); ignored`,
+  });
+  return null;
+}
+
 export function loadOverrides(overridesPath, { explicit = false } = {}) {
   if (!overridesPath) {
     return { ok: true, overrides: {}, warnings: [], error: null, path: null };
@@ -106,6 +117,8 @@ export function loadOverrides(overridesPath, { explicit = false } = {}) {
       domain: typeof entry.domain === 'string' && entry.domain.trim() ? entry.domain.trim().toLowerCase() : null,
       aka: normalizeStringArrayField(skillName, 'aka', entry.aka, warnings),
       not_for: normalizeStringArrayField(skillName, 'not_for', entry.not_for, warnings),
+      max_bytes: normalizePositiveIntField(skillName, 'max_bytes', entry.max_bytes, warnings),
+      max_lines: normalizePositiveIntField(skillName, 'max_lines', entry.max_lines, warnings),
     };
   }
 

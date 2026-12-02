@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'skill-plumb.mjs');
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
 function runCli(args, cwd = ROOT) {
   try {
@@ -26,11 +27,11 @@ try {
   // 1. --help & --version & unknown command
   const help = runCli(['--help']);
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /skill-plumb v0\.1\.0/);
+  assert.ok(help.stdout.includes(`skill-plumb v${PKG_VERSION}`));
 
   const ver = runCli(['--version']);
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '0.1.0');
+  assert.equal(ver.stdout.trim(), PKG_VERSION);
 
   const unk = runCli(['does-not-exist']);
   assert.equal(unk.status, 1);

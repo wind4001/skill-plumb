@@ -115,7 +115,7 @@ export function detectDirectNoTool(query) {
     return { isDirect: false, reason: null };
   }
 
-  const literalEdit = /(?:把.{1,40}(?:里的|中的|第\d+行).{0,25}(?:改成|改为|替换成|删掉|删除|去掉)|只改.{1,25}(?:文案|标题|副标题|常量|版本号|拼写|错别字)|fix (?:a )?typo\b|rename local\b|remove ['"`(]?draft['"`)]?)/i;
+  const literalEdit = /(?:把.{1,40}(?:里的|中的|第\d+行).{0,25}(?:改成|改为|改一下|修改一下|修一下|替换成|删掉|删除|去掉)|(?:只改|改一下|修改一下|修一下).{0,25}(?:文案|标题|副标题|常量|版本号|拼写|错别字|注释)|fix (?:a )?typo\b|rename local\b|remove ['"`(]?draft['"`)]?)/i;
   const simpleReadOrStatus = /^(?:(?:看看|查一下|列出|读取|统计|执行|跑一下).{0,20}(?:git log|git status|git diff|行数|前\s*\d+\s*行|后\s*\d+\s*行|package\.json|tsconfig(?:\.json)?|npm test|pytest|格式化\s*json)(?:\s*(?:状态|输出|就行|即可))?\s*[.?!。？！]*$|(?:run|check|show|read|list)\s+(?:git status|git log|git diff|package\.json|tsconfig\.json|npm test|pytest)(?:\s+(?:now|please|output|status))?\s*[.?!]*$|(?:git status|git log|git diff|npm test|pytest)(?:\s+(?:--short|--stat|--oneline|-s))?\s*[.?!。？！]*$)/i;
   const explicitNoSkill = /(?:不用查文档|直接动手|不需要扩展工具|just read|direct edit|no skill needed)/i;
 

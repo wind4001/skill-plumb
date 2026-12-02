@@ -137,7 +137,46 @@ try {
   assert.equal(refDoc.exitCode, 2);
   assert.ok(refDoc.result.findings.some((f) => f.kind === 'hardcoded_user_path' && f.files.includes('references/guide.md')));
 
-  console.log('test_doctor.mjs PASSED (6/6)');
+  // 7. Per-skill max_bytes & max_lines overrides silence bloat warning; invalid max_bytes emits override warning; est_tokens reported
+  const ovrBloatDir = path.join(tmp, 'ovr-bloat-skills');
+  fs.mkdirSync(path.join(ovrBloatDir, 'ext-cjk-skill'), { recursive: true });
+  fs.mkdirSync(path.join(ovrBloatDir, 'ext-long-skill'), { recursive: true });
+  const cjkBlock = '中文说明内容测试。'.repeat(420); // ~11KB but only ~5 lines
+  fs.writeFileSync(
+    path.join(ovrBloatDir, 'ext-cjk-skill', 'SKILL.md'),
+    `---\nname: ext-cjk-skill\nx-domain: repo\ndescription: "CJK bloat test. Use when testing CJK. Not for database queries."\n---\n\n${cjkBlock}\n`
+  );
+  const longLines165 = Array.from({ length: 165 }, (_, i) => `L${i + 1}`).join('\n');
+  fs.writeFileSync(
+    path.join(ovrBloatDir, 'ext-long-skill', 'SKILL.md'),
+    `---\nname: ext-long-skill\nx-domain: repo\ndescription: "Line bloat test. Use when testing max_lines. Not for SQL tuning."\n---\n\n${longLines165}\n`
+  );
+  const rawBloatDoc = runDoctor({ skillsDirs: [ovrBloatDir], noMcp: true, overridesPath: emptyOvr });
+  assert.equal(rawBloatDoc.exitCode, 2);
+  assert.equal(rawBloatDoc.result.summary.bloated_count, 2);
+  const bloatFinding = rawBloatDoc.result.findings.find((f) => f.kind === 'bloated_skill_md');
+  assert.ok(bloatFinding && Number.isInteger(bloatFinding.est_tokens) && bloatFinding.est_tokens > 0);
+  assert.match(formatDoctorReport(rawBloatDoc.result), /~\d+ tok/);
+
+  const validMaxOvr = path.join(tmp, 'valid-max-ovr.json');
+  fs.writeFileSync(validMaxOvr, JSON.stringify({
+    overrides: {
+      'ext-cjk-skill': { domain: 'repo', max_bytes: 15000 },
+      'ext-long-skill': { domain: 'repo', max_lines: 200 },
+    },
+  }));
+  const relaxedDoc = runDoctor({ skillsDirs: [ovrBloatDir], noMcp: true, overridesPath: validMaxOvr });
+  assert.equal(relaxedDoc.exitCode, 0);
+
+  const badMaxOvr = path.join(tmp, 'bad-max-ovr.json');
+  fs.writeFileSync(badMaxOvr, JSON.stringify({
+    overrides: { 'ext-cjk-skill': { domain: 'repo', max_bytes: -10 } },
+  }));
+  const badMaxDoc = runDoctor({ skillsDirs: [ovrBloatDir], noMcp: true, overridesPath: badMaxOvr });
+  assert.equal(badMaxDoc.exitCode, 2);
+  assert.ok(badMaxDoc.result.findings.some((f) => f.kind === 'override_schema_warning' && f.field === 'max_bytes'));
+
+  console.log('test_doctor.mjs PASSED (7/7)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

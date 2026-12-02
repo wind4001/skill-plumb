@@ -102,7 +102,10 @@ export function runDoctor(opts = {}) {
     if (!disk) continue;
 
     const raw = fs.readFileSync(disk.mdPath, 'utf8').replace(/^\uFEFF/, '');
-    const { lineCount, bytes, maxFence } = measureSkillMarkdown(raw);
+    const { lineCount, bytes, chars, estTokens, maxFence } = measureSkillMarkdown(raw);
+    const ov = ctx.overridesRes?.overrides?.[item.name] || null;
+    const skillMaxLines = ov?.max_lines ?? maxLines;
+    const skillMaxBytes = ov?.max_bytes ?? maxBytes;
     const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
     const nameMatch = fm ? fm[1].match(/^name\s*:\s*["']?([^\r\n"']+)/m) : null;
     const desc = parseDescription(raw);
@@ -130,12 +133,16 @@ export function runDoctor(opts = {}) {
       });
     }
 
-    if (lineCount > maxLines || bytes > maxBytes || maxFence > maxFenceLines) {
+    if (lineCount > skillMaxLines || bytes > skillMaxBytes || maxFence > maxFenceLines) {
       bloatedSkills.push({
         name: item.name,
         domain: item.domain,
         lines: lineCount,
         bytes,
+        chars,
+        est_tokens: estTokens,
+        max_lines: skillMaxLines,
+        max_bytes: skillMaxBytes,
         max_fence: maxFence,
       });
       findings.push({
@@ -146,8 +153,12 @@ export function runDoctor(opts = {}) {
         file: disk.mdPath.replace(/\\/g, '/'),
         lines: lineCount,
         bytes,
+        chars,
+        est_tokens: estTokens,
+        max_lines: skillMaxLines,
+        max_bytes: skillMaxBytes,
         max_fence: maxFence,
-        detail: `Exceeds thin contract budget (lines: ${lineCount}/${maxLines}, bytes: ${bytes}/${maxBytes}, max_fence: ${maxFence}/${maxFenceLines})`,
+        detail: `Exceeds thin contract budget (lines: ${lineCount}/${skillMaxLines}, bytes: ${bytes}/${skillMaxBytes}, ~${estTokens} tok, max_fence: ${maxFence}/${maxFenceLines})`,
       });
     }
 

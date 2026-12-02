@@ -112,6 +112,8 @@ export async function run(options = {}) {
   if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
     return {
       facts: {
+        exit_code: 1,
+        exit_meaning: 'error',
         scan_completed: false,
         target_dir: targetDir,
         error: `target directory does not exist or is not a directory: ${targetDir}`,
@@ -149,6 +151,8 @@ export async function run(options = {}) {
   if (secRes.exitCode === 1 || pathRes.exitCode === 1 || linkRes.exitCode === 1) {
     return {
       facts: {
+        exit_code: 1,
+        exit_meaning: 'error',
         scan_completed: false,
         target_dir: targetDir,
         error: secRes.facts.error || pathRes.facts.error || linkRes.facts.error || 'sub-module failed',
@@ -277,8 +281,13 @@ export async function run(options = {}) {
     manual_checks_remaining: manualRemaining,
   };
 
+  const topExitCode = incomplete ? 2 : 0;
+  const topExitMeaning = incomplete ? 'incomplete_coverage' : 'complete_coverage';
+
   return {
     facts: {
+      exit_code: topExitCode,
+      exit_meaning: topExitMeaning,
       scan_completed: true,
       target_dir: targetDir,
       git: secRes.facts.git,
@@ -287,29 +296,92 @@ export async function run(options = {}) {
       paths_ports: pathRes.facts,
       links: linkRes.facts,
     },
-    exitCode: incomplete ? 2 : 0,
+    exitCode: topExitCode,
+  };
+}
+
+function capGroupedBucket(bucket, maxItems) {
+  if (!bucket || !Array.isArray(bucket.items)) return bucket;
+  return {
+    total_groups: bucket.total_groups,
+    truncated: bucket.truncated || bucket.items.length > maxItems,
+    items: bucket.items.slice(0, maxItems).map((item) => {
+      const allLines = item.lines || [];
+      const extraLines = Math.max(0, allLines.length - 5) + (item.more_lines || 0);
+      return {
+        severity: item.severity,
+        kind: item.kind,
+        file: item.file,
+        ...(item.is_test_or_fixture ? { is_test_or_fixture: true } : {}),
+        ...(item.scope ? { scope: item.scope } : {}),
+        ...(item.commit ? { commit: item.commit } : {}),
+        lines: allLines.slice(0, 5),
+        ...(extraLines > 0 ? { lines_truncated: true, more_lines: extraLines } : {}),
+        count: item.count,
+        ...(item.pii_id ? { pii_id: item.pii_id } : {}),
+      };
+    }),
+  };
+}
+
+function compactDocDriftHints(hints) {
+  if (!hints) return null;
+  const changed = Array.isArray(hints.changed_files) ? hints.changed_files : [];
+  const stale = Array.isArray(hints.stale_markers) ? hints.stale_markers : [];
+  return {
+    changed_files_checked: Boolean(hints.changed_files_checked),
+    changed_files_count: hints.changed_files_count ?? changed.length,
+    changed_files: changed.slice(0, 12),
+    ...(changed.length > 12 ? { changed_files_truncated: true } : {}),
+    stale_markers_total: hints.stale_markers_total ?? stale.length,
+    stale_markers_truncated: Boolean(hints.stale_markers_truncated || stale.length > 8),
+    stale_markers: stale.slice(0, 8),
   };
 }
 
 export function buildCompactSummary(fullFacts, outPath) {
+  const s = fullFacts.summary || {};
+  const compactSummary = {
+    exit_meaning: s.exit_meaning,
+    verdict: s.verdict,
+    high_count: s.high_count,
+    medium_count: s.medium_count,
+    low_count: s.low_count,
+    auto_fixable_count: s.auto_fixable_count,
+    needs_user_decision_count: s.needs_user_decision_count,
+    needs_review_low_count: s.needs_review_low_count,
+    test_fixture_findings_count: s.test_fixture_findings_count,
+    pii_terms_checked: s.pii_terms_checked,
+    auto_fixable_grouped: capGroupedBucket(s.auto_fixable_grouped, 8),
+    needs_user_decision_grouped: capGroupedBucket(s.needs_user_decision_grouped, 8),
+    needs_review_low_grouped: capGroupedBucket(s.needs_review_low_grouped, 5),
+    scopes_checked: s.scopes_checked,
+    scopes_skipped: s.scopes_skipped,
+    skipped_count: s.skipped_count,
+    skipped_sample: (s.skipped_sample || []).slice(0, 8),
+    manual_checks_remaining: s.manual_checks_remaining,
+  };
+
   return {
+    exit_code: fullFacts.exit_code ?? (s.exit_meaning === 'incomplete_coverage' ? 2 : 0),
+    exit_meaning: fullFacts.exit_meaning ?? s.exit_meaning,
     scan_completed: fullFacts.scan_completed,
     target_dir: fullFacts.target_dir,
     full_report_path: outPath,
     git: fullFacts.git,
-    summary: fullFacts.summary,
+    summary: compactSummary,
     calibration: {
       secrets_files_scanned: fullFacts.secrets?.calibration?.files_scanned ?? null,
       tracked_files_count: fullFacts.secrets?.calibration?.tracked_files_count ?? null,
       untracked_files_count: fullFacts.secrets?.calibration?.untracked_files_count ?? null,
       safely_ignored_sensitive_files: fullFacts.secrets?.safely_ignored_sensitive_files?.length ?? 0,
       safely_ignored_privacy_files: fullFacts.paths_ports?.privacy_files?.safely_ignored_count ?? 0,
-      compose_files_checked: fullFacts.paths_ports?.compose_and_env?.compose_files_checked ?? [],
-      env_example_files_checked: fullFacts.paths_ports?.compose_and_env?.env_example_files_checked ?? [],
+      compose_files_checked: (fullFacts.paths_ports?.compose_and_env?.compose_files_checked ?? []).slice(0, 10),
+      env_example_files_checked: (fullFacts.paths_ports?.compose_and_env?.env_example_files_checked ?? []).slice(0, 10),
       markdown_files_checked: fullFacts.links?.calibration?.markdown_files_checked ?? null,
       local_links_checked: fullFacts.links?.calibration?.local_links_checked ?? null,
     },
-    doc_drift_hints: fullFacts.paths_ports?.doc_drift_hints ?? null,
+    doc_drift_hints: compactDocDriftHints(fullFacts.paths_ports?.doc_drift_hints),
     git_identity: fullFacts.paths_ports?.git_identity ?? null,
   };
 }
@@ -332,7 +404,7 @@ if (isMain) {
     boolFlags: ['no-history'],
   });
   if (!parsed.ok) {
-    console.log(JSON.stringify({ scan_completed: false, error: parsed.error }, null, 2));
+    console.log(JSON.stringify({ exit_code: 1, exit_meaning: 'error', scan_completed: false, error: parsed.error }, null, 2));
     process.exit(1);
   }
   if (parsed.help) {

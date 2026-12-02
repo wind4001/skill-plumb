@@ -13,6 +13,7 @@ const SUITES = [
   'test_doctor.mjs',
   'test_cli.mjs',
   'test_examples.mjs',
+  'test_stats.mjs',
 ];
 
 const started = Date.now();

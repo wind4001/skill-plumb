@@ -14,6 +14,8 @@ import {
   runInspect,
   runList,
   runScaffold,
+  runStats,
+  formatStatsReport,
   syncLiveCatalog,
 } from '../src/index.mjs';
 
@@ -22,9 +24,9 @@ const PKG_PATH = path.resolve(HERE, '..', 'package.json');
 
 function getVersion() {
   try {
-    return JSON.parse(fs.readFileSync(PKG_PATH, 'utf8')).version || '0.1.0';
+    return JSON.parse(fs.readFileSync(PKG_PATH, 'utf8')).version || '0.2.0';
   } catch {
-    return '0.1.0';
+    return '0.2.0';
   }
 }
 
@@ -42,6 +44,7 @@ Commands:
   brief                   Show active domains and skill counts (auto-syncs via source fingerprint)
   list <domain>           List skills & MCPs inside a domain
   sync                    Force-rebuild catalog cache and report missing Not-for boundaries
+  stats                   Read-only usage & distrust-tax telemetry across local session logs
   init-plugin             Generate a portable routing-rule plugin or AGENTS.md snippet
 
 Global / Common Options:
@@ -65,6 +68,7 @@ function printSubHelp(cmd) {
     brief: `Usage: skill-plumb brief [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
     list: `Usage: skill-plumb list <domain> [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
     inspect: `Usage: skill-plumb inspect "<query>" [--domain <d>] [--limit 5] [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
+    stats: `Usage: skill-plumb stats [--days 14] [--adapter auto|antigravity|codex] [--logs-dir <dir>]... [--skills-dir <dir>]... [--include-dev] [--json] [--out <file>]`,
     'init-plugin': `Usage: skill-plumb init-plugin [--out-dir <dir_or_file>] [--out <file>] [--format plugin|agents-md] [--force] [--dry-run]`,
   };
   console.log(helps[cmd] || helps.doctor);
@@ -74,6 +78,7 @@ const VALUE_FLAGS = new Set([
   '--skills-dir', '--mcp-cfg', '--overrides', '--domains', '--catalog', '--out', '--out-dir',
   '--name', '--domain', '--summary', '--use-when', '--not-for', '--mode',
   '--max-lines', '--max-bytes', '--limit', '--format', '--check-mirror',
+  '--days', '--adapter', '--logs-dir',
 ]);
 
 function assignValueFlag(opts, flag, val) {
@@ -95,11 +100,15 @@ function assignValueFlag(opts, flag, val) {
   else if (flag === '--limit') opts.limit = Number(val);
   else if (flag === '--format') opts.format = val;
   else if (flag === '--check-mirror') opts.checkMirror = val;
+  else if (flag === '--days') opts.days = Number(val);
+  else if (flag === '--adapter') opts.adapter = val;
+  else if (flag === '--logs-dir') opts.logsDirs.push(val);
 }
 
 function parseSubArgs(argv) {
   const opts = {
     skillsDirs: [],
+    logsDirs: [],
     pos: [],
     help: false,
     json: false,
@@ -109,6 +118,7 @@ function parseSubArgs(argv) {
     skipRouting: false,
     skipVerify: false,
     noSync: false,
+    includeDev: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -128,6 +138,8 @@ function parseSubArgs(argv) {
       opts.skipVerify = true;
     } else if (a === '--no-sync') {
       opts.noSync = true;
+    } else if (a === '--include-dev') {
+      opts.includeDev = true;
     } else if (VALUE_FLAGS.has(a)) {
       if (i + 1 >= argv.length || !argv[i + 1].trim() || argv[i + 1].startsWith('-')) {
         return { ok: false, error: `Missing value for ${a}` };
@@ -191,7 +203,7 @@ if (cmd === '--version' || cmd === '-v') {
 }
 
 const KNOWN_COMMANDS = new Set([
-  'doctor', 'scaffold', 'gate', 'sync', 'brief', 'list', 'inspect', 'init-plugin',
+  'doctor', 'scaffold', 'gate', 'sync', 'brief', 'list', 'inspect', 'stats', 'init-plugin',
 ]);
 if (!KNOWN_COMMANDS.has(cmd)) {
   emitJsonAndExit(1, {
@@ -212,19 +224,19 @@ if (opts.help) {
 
 if (cmd === 'doctor') {
   if (opts.pos.length > 0) {
-    emitJsonAndExit(1, { scan_completed: false, exit_code: 1, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
+    emitJsonAndExit(1, { exit_code: 1, scan_completed: false, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
   }
   if (!isPositiveIntOption(opts.maxLines) || !isPositiveIntOption(opts.maxBytes)) {
-    emitJsonAndExit(1, { scan_completed: false, exit_code: 1, error: '--max-lines and --max-bytes must be positive integers' });
+    emitJsonAndExit(1, { exit_code: 1, scan_completed: false, error: '--max-lines and --max-bytes must be positive integers' });
   }
   const out = runDoctor(opts);
-  if (out.exitCode === 1) emitJsonAndExit(1, { scan_completed: false, exit_code: 1, error: out.error });
+  if (out.exitCode === 1) emitJsonAndExit(1, { exit_code: 1, scan_completed: false, error: out.error });
   const serialized = JSON.stringify(out.result, null, 2) + '\n';
   if (opts.out) {
     try {
       writeOutFile(opts.out, serialized);
     } catch (err) {
-      emitJsonAndExit(1, { scan_completed: false, exit_code: 1, error: `Failed to write --out "${opts.out}": ${err.message}` });
+      emitJsonAndExit(1, { exit_code: 1, scan_completed: false, error: `Failed to write --out "${opts.out}": ${err.message}` });
     }
   }
   if (opts.json) process.stdout.write(serialized);
@@ -232,43 +244,43 @@ if (cmd === 'doctor') {
   process.exit(out.exitCode);
 } else if (cmd === 'scaffold') {
   if (opts.pos.length > 0) {
-    emitJsonAndExit(1, { scaffolded: false, exit_code: 1, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
+    emitJsonAndExit(1, { exit_code: 1, scaffolded: false, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
   }
   try {
     const out = runScaffold({ ...opts, outDir: opts.outDir || opts.out });
     if (out.exitCode === 1 && !out.result) {
-      emitJsonAndExit(1, { scaffolded: false, exit_code: 1, error: out.error });
+      emitJsonAndExit(1, { exit_code: 1, scaffolded: false, error: out.error });
     }
     emitJsonAndExit(out.exitCode, out.result, opts.outDir ? opts.out : null);
   } catch (err) {
-    emitJsonAndExit(1, { scaffolded: false, exit_code: 1, error: err.message });
+    emitJsonAndExit(1, { exit_code: 1, scaffolded: false, error: err.message });
   }
 } else if (cmd === 'gate') {
   if (opts.pos.length !== 1) {
-    emitJsonAndExit(1, { gate_passed: false, exit_code: 1, error: 'Provide exactly one <skill_dir> path' });
+    emitJsonAndExit(1, { exit_code: 1, gate_passed: false, error: 'Provide exactly one <skill_dir> path' });
   }
   if (!isPositiveIntOption(opts.maxLines) || !isPositiveIntOption(opts.maxBytes)) {
-    emitJsonAndExit(1, { gate_passed: false, exit_code: 1, error: '--max-lines and --max-bytes must be positive integers' });
+    emitJsonAndExit(1, { exit_code: 1, gate_passed: false, error: '--max-lines and --max-bytes must be positive integers' });
   }
   try {
     const out = runGate({ ...opts, skillDir: opts.pos[0], outFile: opts.catalogPath });
     if (out.exitCode === 1 && !out.result) {
-      emitJsonAndExit(1, { gate_passed: false, exit_code: 1, error: out.error });
+      emitJsonAndExit(1, { exit_code: 1, gate_passed: false, error: out.error });
     }
     emitJsonAndExit(out.exitCode, out.result, opts.out);
   } catch (err) {
-    emitJsonAndExit(1, { gate_passed: false, exit_code: 1, error: err.message });
+    emitJsonAndExit(1, { exit_code: 1, gate_passed: false, error: err.message });
   }
 } else if (cmd === 'sync') {
   if (opts.pos.length > 0) {
-    emitJsonAndExit(1, { synced: false, exit_code: 1, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
+    emitJsonAndExit(1, { exit_code: 1, synced: false, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
   }
   try {
     const { summary } = syncLiveCatalog({ ...opts, outFile: opts.catalogPath });
     const hasWarnings = (summary.override_warnings && summary.override_warnings.length > 0);
     emitJsonAndExit(summary.missing_not_for_count > 0 || hasWarnings ? 2 : 0, summary, opts.out);
   } catch (err) {
-    emitJsonAndExit(1, { synced: false, exit_code: 1, error: err.message });
+    emitJsonAndExit(1, { exit_code: 1, synced: false, error: err.message });
   }
 } else if (cmd === 'brief') {
   if (opts.pos.length > 0) {
@@ -302,17 +314,39 @@ if (cmd === 'doctor') {
   } catch (err) {
     emitJsonAndExit(1, { exit_code: 1, error: err.message });
   }
+} else if (cmd === 'stats') {
+  if (opts.pos.length > 0) {
+    emitJsonAndExit(1, { exit_code: 1, exit_meaning: 'error', scan_completed: false, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
+  }
+  if (!isPositiveIntOption(opts.days)) {
+    emitJsonAndExit(1, { exit_code: 1, exit_meaning: 'error', scan_completed: false, error: '--days must be a positive integer' });
+  }
+  const out = runStats(opts);
+  if (out.exitCode === 1) {
+    emitJsonAndExit(1, { exit_code: 1, exit_meaning: 'error', scan_completed: false, error: out.error });
+  }
+  const serialized = JSON.stringify(out.result, null, 2) + '\n';
+  if (opts.out) {
+    try {
+      writeOutFile(opts.out, serialized);
+    } catch (err) {
+      emitJsonAndExit(1, { exit_code: 1, exit_meaning: 'error', scan_completed: false, error: `Failed to write --out "${opts.out}": ${err.message}` });
+    }
+  }
+  if (opts.json) process.stdout.write(serialized);
+  else process.stdout.write(formatStatsReport(out.result));
+  process.exit(out.exitCode);
 } else if (cmd === 'init-plugin') {
   if (opts.pos.length > 0) {
-    emitJsonAndExit(1, { initialized: false, exit_code: 1, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
+    emitJsonAndExit(1, { exit_code: 1, initialized: false, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
   }
   try {
     const out = runInitPlugin({ ...opts, outDir: opts.outDir || opts.out });
     if (out.exitCode === 1 && !out.result) {
-      emitJsonAndExit(1, { initialized: false, exit_code: 1, error: out.error });
+      emitJsonAndExit(1, { exit_code: 1, initialized: false, error: out.error });
     }
     emitJsonAndExit(out.exitCode, out.result, opts.outDir ? opts.out : null);
   } catch (err) {
-    emitJsonAndExit(1, { initialized: false, exit_code: 1, error: err.message });
+    emitJsonAndExit(1, { exit_code: 1, initialized: false, error: err.message });
   }
 }

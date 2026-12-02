@@ -20,7 +20,7 @@ Most `SKILL.md` files today mix fragile bash snippets, prose reminders ("remembe
 - **Shrink `SKILL.md` to a 1-page judgment contract** (`<= 150` lines) while moving repeatable environment checks into **zero-dependency `0/1/2` Node probes** that never silently hide gaps.
 - **Route 50–100+ skills in two stages (`inspect`)** — cutting scanned candidates by ~91% and returning `NONE` on trivial local edits.
 - **Fix third-party skill collisions without editing upstream files** via external `router_overrides.json` (SHA-256 byte-identical preservation).
-- **Audit, scaffold, and black-box gate (`doctor`, `scaffold`, `gate`)** every skill across Claude Code, Codex, Antigravity, Gemini CLI, and `.agents/skills`.
+- **Audit, scaffold, gate, and measure (`doctor`, `scaffold`, `gate`, `stats`)** every skill across Claude Code, Codex, Antigravity, Gemini CLI, and `.agents/skills`.
 
 ---
 
@@ -118,11 +118,12 @@ Suggested router_overrides.json snippet (zero-invasion fix):
    - `0` = check completed cleanly (still inspect `findings` / `calibration` — `0` means coverage finished, not "rubber-stamp safe").
    - `1` = bad CLI flags, missing target, or symlink escape (`realpathSync` containment).
    - `2` = verified findings **or incomplete coverage** (`scopes_skipped`, offline API, oversized files). Agents are forbidden from reporting "clean" on `exit 2`.
+   - Probes put `exit_code`, `exit_meaning`, and `scan_completed` at the top of JSON output and support UTF-8 `--out <file>` (with compact stdout summaries on large scanners such as `pre-publish-audit`) so shells like PowerShell 5.1 never mangle large JSON or fold `exit 2`.
 2. **Zero-Invasion `router_overrides.json` + Ambiguity Escalation**:
-   - Plugin managers overwrite upstream `SKILL.md` files on upgrade. Keep custom `domain`, bilingual `aka` aliases, and `not_for` exclusions externally in `router_overrides.json`.
+   - Plugin managers overwrite upstream `SKILL.md` files on upgrade. Keep custom `domain`, bilingual `aka` aliases, `not_for` exclusions, and optional per-skill `max_bytes` / `max_lines` budgets externally in `router_overrides.json`.
    - `inspect` auto-refreshes via `mtimeMs + size` SHA-256 fingerprint, strips `(use sibling)` hints and self-slug tokens so siblings never self-penalize, and emits `ambiguous: true` when two crowded candidates tie within 20% and lack `Not for`.
 3. **Self-Service Authoring + 6-Gate Acceptance (`scaffold` + `gate`)**:
-   - Coding agents can scaffold a new skill (`full`, `lite`, or `ops`), write domain checks, and validate frontmatter, line/byte budgets, relative links, probe `--help`/bad-flag behavior, `verify_*.mjs`, and self-routing before shipping.
+   - Coding agents can scaffold a new skill (`full`, `lite`, or `ops`), write domain checks, and validate frontmatter, line/byte/`est_tokens` budgets, relative links, probe `--help`/bad-flag behavior (including `x-probe:` frontmatter entries and non-blocking `warnings[]`), `verify_*.mjs`, and self-routing before shipping.
 
 ---
 
@@ -171,6 +172,10 @@ npx skill-plumb sync
 # 5. Generate a portable routing-rule plugin or AGENTS.md snippet
 npx skill-plumb init-plugin --format plugin --out ./skill-plumb-router
 npx skill-plumb init-plugin --format agents-md --out ./AGENTS.md
+
+# 6. Read-only usage & distrust-tax telemetry across local session logs
+npx skill-plumb stats --days 14
+npx skill-plumb stats --adapter auto --json --out stats.json
 ```
 
 * **Customize routing boundaries**: [templates/router_overrides.example.json](templates/router_overrides.example.json)

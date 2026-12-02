@@ -2,6 +2,18 @@
 
 All notable changes to `skill-plumb` will be documented in this file.
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- **`skill-plumb stats` subcommand (`src/stats.mjs`)**: Read-only usage and distrust-tax (`script_source_read_sessions`) aggregator with pluggable `antigravity` and `codex` session adapters (`--days`, `--adapter`, `--logs-dir`, `--skills-dir`, `--include-dev`, `--json`, `--out`). Covers `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.gemini/config/skills`, distinguishes shell source reads (`cat`/`Get-Content`) from actual probe executions, isolates out-of-window (`< cutoffMs`) logs, recovers JSON `exit_code: 2` despite PowerShell 5.1 shell exit-code folding, excludes dev/refactor sessions by default, and exits `2` (`incomplete_coverage`) whenever `scopes_skipped > 0` or `unparsed_lines > 0`.
+- **`x-probe:` frontmatter & Gate 4 `warnings[]` (`src/gate.mjs`)**: Supports explicit `x-probe:` script paths with containment checks and emits non-blocking `warnings[]` (`no_probe_script_checked`, `probe_error_not_json`) for `D-Full` skills.
+- **Thinness token visibility & per-skill budget overrides (`src/gate.mjs`, `src/doctor.mjs`, `src/overrides.mjs`)**: Reports `chars` and `est_tokens` metrics on `SKILL.md` and honors positive-integer `max_bytes` / `max_lines` overrides from `router_overrides.json` in both `doctor` and `gate` (invalid values emit `override_schema_warning`).
+
+### Changed
+- **`0/1/2` probe contract & `--out` compact summaries**: Standardized `exit_code`, `exit_meaning`, and `scan_completed` as top-level leading keys across `templates/` and `examples/pre-publish-audit` (including `exit 1` errors), reduced `--out` stdout summary size, preserved `lines_truncated` / cumulative `more_lines` in `capGroupedBucket`, and documented `--out` over PowerShell `>` redirection.
+- **Chinese literal-edit `detectDirectNoTool` guard (`src/scorer.mjs`)**: Relaxed direct-edit detection for trivial Chinese copy edits while keeping heavy audit intents unblocked; updated `examples/oss-eval/SKILL.md` `Not for` and `templates/plugin/rules/AGENTS.md` (`inspect` requires no stdin redirection).
+- **Test isolation**: Passed explicit `domainsPath` fixtures in `tests/test_router.mjs`, `tests/test_doctor.mjs`, and `tests/test_dfactory.mjs` so local `~/.config/skill-plumb/domains.json` never leaks into test assertions.
+
 ## [0.1.0] - 2026-11-27
 
 ### Added

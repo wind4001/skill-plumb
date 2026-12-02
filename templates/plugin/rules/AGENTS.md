@@ -13,7 +13,7 @@ Use progressive routing to keep agent context lean and prevent skill misrouting 
    ```bash
    npx --yes skill-plumb inspect "<task intent>" --limit 3
    ```
-   - `skill-plumb` automatically refreshes its catalog cache whenever `SKILL.md` files or `router_overrides.json` change (zero manual sync needed).
+   - `skill-plumb` is synchronous and does NOT read stdin (do NOT append `< /dev/null` or `< $null` on Windows PowerShell 5.1); it automatically refreshes its catalog cache whenever `SKILL.md` files or `router_overrides.json` change.
    - If `predicted` is `"NONE"` (`direct_no_tool: true`), solve directly with built-in tools.
    - If `ambiguous: true` or `missing_not_for_warning: true`, compare each candidate's `use_when` and `not_for` boundaries before choosing.
 

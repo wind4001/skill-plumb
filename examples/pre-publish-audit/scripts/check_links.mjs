@@ -158,6 +158,8 @@ export async function run(options = {}) {
   if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
     return {
       facts: {
+        exit_code: 1,
+        exit_meaning: 'error',
         scan_completed: false,
         error: `target directory does not exist or is not a directory: ${targetDir}`,
       },
@@ -346,9 +348,12 @@ export async function run(options = {}) {
   const incomplete = skipped.length > 0;
   const highCount = findings.filter((f) => f.severity === 'high').length;
   const mediumCount = findings.filter((f) => f.severity === 'medium').length;
+  const topExitCode = incomplete ? 2 : 0;
 
   return {
     facts: {
+      exit_code: topExitCode,
+      exit_meaning: incomplete ? 'incomplete_coverage' : 'complete_coverage',
       scan_completed: true,
       target_dir: targetDir,
       calibration: {
@@ -379,7 +384,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve
 if (isMain) {
   const parsed = parseCliArgs(process.argv.slice(2), { valueFlags: ['out'] });
   if (!parsed.ok) {
-    console.log(JSON.stringify({ scan_completed: false, error: parsed.error }, null, 2));
+    console.log(JSON.stringify({ exit_code: 1, exit_meaning: 'error', scan_completed: false, error: parsed.error }, null, 2));
     process.exit(1);
   }
   if (parsed.help) {

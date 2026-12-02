@@ -30,3 +30,4 @@ export { runScaffold } from './scaffold.mjs';
 export { runGate, findHardcodedUserPaths } from './gate.mjs';
 export { runDoctor, formatDoctorReport } from './doctor.mjs';
 export { runInitPlugin } from './init_plugin.mjs';
+export { runStats, formatStatsReport } from './stats.mjs';

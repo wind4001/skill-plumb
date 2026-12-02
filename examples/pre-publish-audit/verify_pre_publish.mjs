@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Comprehensive 17-case permanent regression suite for D-group pre-publish-audit.
+// Comprehensive 19-case permanent regression suite for D-group pre-publish-audit.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -568,6 +568,12 @@ try {
     const outPath = path.join(tmpRoot, 'out dir', 'audit_report.json');
     const r = runAll([d, '--out', outPath], isolatedGitEnv);
     eq(r.code, 0, 'exit 0');
+    eq(r.json.exit_code, 0, 'top-level exit_code is 0');
+    eq(r.json.exit_meaning, 'complete_coverage', 'top-level exit_meaning is complete_coverage');
+    const keys = Object.keys(r.json);
+    eq(keys[0], 'exit_code', 'exit_code is first JSON key');
+    eq(keys[1], 'exit_meaning', 'exit_meaning is second JSON key');
+    ok(Buffer.byteLength(r.out, 'utf8') <= 4096, `compact stdout <= 4096 bytes (got ${Buffer.byteLength(r.out, 'utf8')})`);
     eq(r.json.full_report_path, outPath, 'stdout includes full_report_path');
     ok(!r.json.secrets, 'compact stdout omits full secrets array');
     ok(r.json.calibration && r.json.calibration.secrets_files_scanned > 0, 'compact stdout includes calibration');
@@ -575,6 +581,8 @@ try {
     const rawBytes = fs.readFileSync(outPath);
     ok(!(rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf), 'no UTF-8 BOM');
     const full = JSON.parse(rawBytes.toString('utf8'));
+    eq(full.exit_code, 0, 'full report has exit_code');
+    eq(Object.keys(full)[0], 'exit_code', 'full report exit_code is first key');
     ok(full.secrets && full.paths_ports && full.links, 'full report has all 3 sub-module sections');
 
     const h = runAll(['--help']);
@@ -656,6 +664,43 @@ try {
     ok(autoFiles.includes('src/loader.ts'), 'production path present in auto_fixable');
     ok(!autoFiles.includes('tests/parser.test.ts'), 'test-fixture path does not pollute auto_fixable');
     ok(r.json.paths_ports.findings.some((f) => f.file === 'tests/parser.test.ts' && f.severity === 'low' && f.is_test_or_fixture), 'test path downgraded to low');
+  });
+
+  // 19 capGroupedBucket preserves lines_truncated and cumulative more_lines on compact stdout
+  await t('19 compact --out summary preserves lines_truncated and cumulative more_lines when >5 lines match', () => {
+    const d = path.join(tmpRoot, '19-cap-lines');
+    initRepo(d);
+    const tenLines = Array.from({ length: 10 }, (_, i) => `const p${i + 1} = "/Users/alice/file${i + 1}.txt";`).join('\n') + '\n';
+    const fiveLines = Array.from({ length: 5 }, (_, i) => `const q${i + 1} = "/Users/alice/short${i + 1}.txt";`).join('\n') + '\n';
+    writeFiles(d, {
+      'src/many.ts': tenLines,
+      'src/few.ts': fiveLines,
+    });
+    commitAll(d, 'add multi-line paths', isolatedGitEnv);
+
+    const outPath = path.join(tmpRoot, '19-report.json');
+    const r = runAll([d, '--out', outPath], isolatedGitEnv);
+    eq(r.code, 0, 'exit 0');
+    const full = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+
+    const compactMany = r.json.summary.auto_fixable_grouped.items.find((x) => x.file === 'src/many.ts');
+    ok(compactMany, 'compact summary has src/many.ts');
+    eq(compactMany.lines.length, 5, 'compact lines capped at 5');
+    eq(compactMany.lines_truncated, true, 'compact item marks lines_truncated: true');
+    eq(compactMany.more_lines, 5, 'compact item cumulative more_lines is 5');
+    eq(compactMany.count, 10, 'compact item count is 10');
+
+    const fullMany = full.summary.auto_fixable_grouped.items.find((x) => x.file === 'src/many.ts');
+    ok(fullMany, 'full report has src/many.ts');
+    eq(fullMany.lines.length, 8, 'full report lines capped at 8');
+    eq(fullMany.more_lines, 2, 'full report more_lines is 2');
+    eq(fullMany.count, 10, 'full report count is 10');
+
+    const compactFew = r.json.summary.auto_fixable_grouped.items.find((x) => x.file === 'src/few.ts');
+    ok(compactFew, 'compact summary has src/few.ts');
+    eq(compactFew.lines.length, 5, 'few.ts has 5 lines');
+    eq(compactFew.lines_truncated, undefined, 'few.ts does not emit lines_truncated');
+    eq(compactFew.more_lines, undefined, 'few.ts does not emit more_lines');
   });
 
   const dSkill = fs.readFileSync(path.join(HERE, 'SKILL.md'), 'utf8');

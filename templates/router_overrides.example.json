@@ -15,6 +15,7 @@
     },
     "external-cli-helper": {
       "domain": "meta_collab",
+      "max_bytes": 12000,
       "aka": [
         "headless cli run",
         "one-shot cli prompt"

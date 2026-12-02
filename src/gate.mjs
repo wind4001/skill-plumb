@@ -17,7 +17,8 @@ import {
   syncLiveCatalog,
 } from './catalog.mjs';
 import { DEFAULT_DOMAINS, inferDomain, loadDomainsConfig, parseFrontmatterDomain } from './domains.mjs';
-import { realpathNative } from './discovery.mjs';
+import { discoverOverridesPath, realpathNative } from './discovery.mjs';
+import { loadOverrides } from './overrides.mjs';
 import { scoreTwoStage } from './scorer.mjs';
 
 function isWithinRoot(rootReal, targetReal) {
@@ -62,6 +63,9 @@ export function measureSkillMarkdown(raw) {
   const text = String(raw || '').replace(/^\uFEFF/, '');
   const lines = text.split(/\r?\n/);
   const bytes = Buffer.byteLength(text, 'utf8');
+  const chars = text.length;
+  const nonAsciiChars = (text.match(/[^\x00-\x7f]/g) || []).length;
+  const estTokens = Math.ceil((chars - nonAsciiChars) / 4 + nonAsciiChars * 0.8);
   let fenceChar = null;
   let fenceMinLen = 0;
   let fenceLen = 0;
@@ -90,7 +94,27 @@ export function measureSkillMarkdown(raw) {
   if (fenceChar && fenceLen > maxFence) {
     maxFence = fenceLen;
   }
-  return { lines, lineCount: lines.length, bytes, maxFence };
+  return { lines, lineCount: lines.length, bytes, chars, nonAsciiChars, estTokens, maxFence };
+}
+
+function parseFrontmatterProbe(raw) {
+  const clean = String(raw || '').replace(/^\uFEFF/, '');
+  const fm = clean.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fm) return null;
+  const m = fm[1].match(/^x-probe\s*:\s*["']?([^\r\n"'#]+)["']?/mi);
+  return m ? m[1].trim() : null;
+}
+
+function hasJsonExitCode1(stdout, stderr) {
+  for (const raw of [stderr, stdout]) {
+    const txt = String(raw || '').trim();
+    if (!txt.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(txt);
+      if (parsed && typeof parsed === 'object' && parsed.exit_code === 1) return true;
+    } catch { /* ignore */ }
+  }
+  return false;
 }
 
 function extractFrontmatter(raw, fallbackName) {
@@ -179,8 +203,6 @@ export function findSkillUserPathLeaks(skillReal, rawMd) {
 }
 
 export function runGate(opts = {}) {
-  const maxLines = opts.maxLines ?? 150;
-  const maxBytes = opts.maxBytes ?? 9000;
   const modeOpt = opts.mode || 'auto';
 
   if (!['auto', 'full', 'lite'].includes(modeOpt)) {
@@ -189,7 +211,15 @@ export function runGate(opts = {}) {
   if (!opts.skillDir) {
     return { exitCode: 1, error: 'Provide exactly one <skill_dir> path' };
   }
-  const abs = path.resolve(opts.cwd || process.cwd(), opts.skillDir);
+  const cwd = opts.cwd || process.cwd();
+  const overridesPath = discoverOverridesPath({ overridesPath: opts.overridesPath, cwd });
+  const overridesRes = typeof opts.overridesPath === 'string' && !opts.overridesPath.trim()
+    ? { ok: false, overrides: {}, warnings: [], error: 'Overrides file path cannot be empty' }
+    : loadOverrides(overridesPath, { explicit: Boolean(opts.overridesPath) });
+  if (!overridesRes.ok) {
+    return { exitCode: 1, error: overridesRes.error };
+  }
+  const abs = path.resolve(cwd, opts.skillDir);
   if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
     return { exitCode: 1, error: `Skill directory not found: ${opts.skillDir}` };
   }
@@ -208,8 +238,9 @@ export function runGate(opts = {}) {
   }
 
   const failures = [];
+  const warnings = [];
   const rawMd = fs.readFileSync(mdPath, 'utf8');
-  const { lineCount, bytes, maxFence } = measureSkillMarkdown(rawMd);
+  const { lineCount, bytes, chars, estTokens, maxFence } = measureSkillMarkdown(rawMd);
 
   // Gate 1: Frontmatter & Use when / Not for boundary
   const fm = extractFrontmatter(rawMd, path.basename(skillReal));
@@ -219,6 +250,10 @@ export function runGate(opts = {}) {
   const clauses = extractRoutingClauses(fm.desc);
   if (!clauses.hasUseWhen) failures.push({ gate: 'frontmatter_boundary', reason: 'Description missing explicit `Use when` trigger conditions' });
   if (!clauses.hasNotFor) failures.push({ gate: 'frontmatter_boundary', reason: 'Description missing explicit non-empty `Not for` exclusions' });
+
+  const skillOvr = overridesRes.overrides?.[fm.name] || null;
+  const maxLines = opts.maxLines ?? skillOvr?.max_lines ?? 150;
+  const maxBytes = opts.maxBytes ?? skillOvr?.max_bytes ?? 9000;
 
   // Gate 2: Thinness & inline giant code dump check
   if (lineCount > maxLines) failures.push({ gate: 'thinness', reason: `SKILL.md line count ${lineCount} exceeds limit ${maxLines}` });
@@ -258,9 +293,41 @@ export function runGate(opts = {}) {
   const scriptFiles = fs.existsSync(scriptsDir)
     ? fs.readdirSync(scriptsDir).filter((f) => /^(?:probe|preflight)_.*\.mjs$|^(?:eval|audit)_all\.mjs$/i.test(f))
     : [];
+  const xProbeRel = parseFrontmatterProbe(rawMd);
+  const probeTargets = [];
+  const seenProbePaths = new Set();
+
+  for (const sf of scriptFiles) {
+    const sp = path.join(scriptsDir, sf);
+    try {
+      const realSp = realpathNative(sp);
+      if (isWithinRoot(skillReal, realSp) && !seenProbePaths.has(realSp)) {
+        seenProbePaths.add(realSp);
+        probeTargets.push({ label: sf, absPath: realSp });
+      }
+    } catch { /* ignore */ }
+  }
+
+  if (xProbeRel) {
+    const xpAbs = path.resolve(skillReal, xProbeRel);
+    if (!fs.existsSync(xpAbs)) {
+      failures.push({ gate: 'probe_cli', reason: `Declared x-probe target not found: ${xProbeRel}` });
+    } else {
+      const xpReal = realpathNative(xpAbs);
+      if (!isWithinRoot(skillReal, xpReal)) {
+        failures.push({ gate: 'probe_cli', reason: `Declared x-probe escapes skill root: ${xProbeRel}` });
+      } else if (!fs.statSync(xpReal).isFile()) {
+        failures.push({ gate: 'probe_cli', reason: `Declared x-probe is not a file: ${xProbeRel}` });
+      } else if (!seenProbePaths.has(xpReal)) {
+        seenProbePaths.add(xpReal);
+        probeTargets.push({ label: xProbeRel.replace(/\\/g, '/'), absPath: xpReal });
+      }
+    }
+  }
+
   const verifyFiles = fs.readdirSync(skillReal).filter((f) => /^verify_.*\.mjs$/i.test(f));
   const detectedMode = modeOpt === 'auto'
-    ? (scriptFiles.length > 0 || verifyFiles.length > 0 ? 'full' : 'lite')
+    ? (probeTargets.length > 0 || xProbeRel || verifyFiles.length > 0 ? 'full' : 'lite')
     : modeOpt;
 
   const probeResults = [];
@@ -269,8 +336,9 @@ export function runGate(opts = {}) {
   if (detectedMode === 'full') {
     if (verifyFiles.length === 0) failures.push({ gate: 'verify_suite', reason: 'D-Full skill missing verify_*.mjs regression suite' });
 
-    for (const sf of scriptFiles) {
-      const sp = path.join(scriptsDir, sf);
+    for (const target of probeTargets) {
+      const sp = target.absPath;
+      const sf = target.label;
       try {
         execFileSync(process.execPath, [sp, '--help'], { encoding: 'utf8', timeout: 8000, stdio: 'pipe' });
         probeResults.push({ script: sf, help_exit: 0 });
@@ -286,8 +354,23 @@ export function runGate(opts = {}) {
             gate: 'probe_cli',
             reason: `${sf} rejected unknown flag with exit ${e.status ?? 'null'}${e.signal ? ` (signal ${e.signal})` : ''}, expected 1`,
           });
+        } else if (!hasJsonExitCode1(e.stdout, e.stderr)) {
+          warnings.push({
+            gate: 'probe_cli',
+            code: 'probe_error_not_json',
+            script: sf,
+            detail: `${sf} rejected unknown flag with exit 1 without JSON { exit_code: 1 }`,
+          });
         }
       }
+    }
+
+    if (probeResults.length === 0 && !failures.some((f) => f.gate === 'probe_cli')) {
+      warnings.push({
+        gate: 'probe_cli',
+        code: 'no_probe_script_checked',
+        detail: 'D-Full skill has no scripts/probe_*.mjs or x-probe entry checked by Gate 4',
+      });
     }
 
     if (!opts.skipVerify) {
@@ -398,12 +481,21 @@ export function runGate(opts = {}) {
       name: fm.name,
       mode: detectedMode,
       skill_dir: skillReal,
-      metrics: { lines: lineCount, bytes, max_inline_code_fence: maxFence },
+      metrics: {
+        lines: lineCount,
+        max_lines: maxLines,
+        bytes,
+        max_bytes: maxBytes,
+        chars,
+        est_tokens: estTokens,
+        max_inline_code_fence: maxFence,
+      },
       probes_checked: probeResults,
       verify_results: verifyResults,
       routing_smoke: routingCheck,
       symlink_parity: symlinkCheck,
       router_synced: routerSynced,
+      warnings,
       failures,
     },
   };
