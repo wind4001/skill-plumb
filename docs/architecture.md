@@ -10,7 +10,7 @@ A `SKILL.md` file is a contract, not a tutorial:
 - **Frontmatter (`name`, `x-domain`, `description`)**:
   - `Use when`: positive triggering criteria.
   - `Not for`: explicit negative exclusions separating sibling skills in the same domain.
-- **Line & Byte Budgets**: `<= 150` lines, `<= 9,000` bytes, and no inline fenced code blocks `> 35` lines. Deep guides, schemas, and examples live in `references/*.md` for on-demand loading.
+- **Line & Byte Budgets**: `<= 150` lines, `<= 9,000` bytes, and no inline fenced code blocks `> 35` lines. `doctor` and `gate` also report `chars` and `est_tokens`, and honor optional positive-integer per-skill `max_bytes` / `max_lines` overrides in `router_overrides.json` (with explicit CLI flags taking precedence). Deep guides, schemas, and examples live in `references/*.md` for on-demand loading.
 - **Portability**: Contracts reference `<skill_dir>/scripts/probe_*.mjs` rather than developer-specific absolute filesystem paths.
 
 ---
@@ -29,6 +29,7 @@ All probes must enforce:
 - `fs.realpathSync` containment checks (`isWithinRoot`) to reject symlink escapes.
 - Strict CLI flag validation (`--help`, reject unknown flags with exit `1`).
 - Zero plaintext credential echo (only key names, line numbers, and `[REDACTED]` markers).
+- Leading top-level JSON keys (`exit_code`, `exit_meaning`, `scan_completed` — including on `exit 1` errors) and UTF-8 `--out <file>` output instead of PowerShell `>` redirection (avoids UTF-16LE BOM and `exit 2 -> 1` shell collapse; large scanners such as `pre-publish-audit` emit compact stdout summaries preserving `lines_truncated` and cumulative `more_lines`).
 
 ---
 
@@ -36,9 +37,9 @@ All probes must enforce:
 
 `skill-plumb gate <skill_dir>` runs 6 automated checks:
 1. **Frontmatter Boundary**: valid YAML frontmatter, `name`, `Use when`, and non-empty `Not for`.
-2. **Thinness**: line count, byte size, and max inline code fence length.
+2. **Thinness**: line count, byte size, `chars` / `est_tokens` transparency, and max inline code fence length (honoring per-skill `max_bytes` / `max_lines` overrides in `router_overrides.json` unless overridden by explicit CLI flags).
 3. **Links & Path Hygiene**: all local Markdown links resolve inside `<skill_dir>` with zero hardcoded user-home paths.
-4. **Probes & Regression Suite**: every `scripts/probe_*.mjs`, `scripts/preflight_*.mjs`, `scripts/eval_all.mjs`, or `scripts/audit_all.mjs` exits `0` on `--help` and `1` on unknown flags; every `verify_*.mjs` suite passes in an isolated `os.tmpdir()`.
+4. **Probes & Regression Suite**: every `scripts/probe_*.mjs`, `scripts/preflight_*.mjs`, `scripts/eval_all.mjs`, `scripts/audit_all.mjs`, or frontmatter `x-probe:` target (with containment checks) exits `0` on `--help` and `1` on unknown flags; `D-Full` skills with `0` checked probes or non-JSON `exit 1` probe errors emit non-blocking `warnings[]` (`no_probe_script_checked`, `probe_error_not_json`), and every `verify_*.mjs` suite passes in an isolated `os.tmpdir()`.
 5. **Routing Smoke Check**: verifies the skill matches its own name/trigger when placed in the live catalog.
 6. **Optional Mirror Parity**: opt-in via `--check-mirror <dir>` to verify mirror symlink parity against `<skill_dir>`.
 
@@ -57,11 +58,21 @@ All probes must enforce:
 
 ---
 
-## 5. Production Lessons Preserved in `v0.1.0`
+## 5. Read-Only Usage & Distrust-Tax Telemetry (`skill-plumb stats`)
+
+`skill-plumb stats` audits real session telemetry without modifying logs or registries:
+- **Pluggable Adapters (`src/stats/adapters/antigravity.mjs`, `codex.mjs`)**: Scans local session transcripts across `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.gemini/config/skills`.
+- **Distrust-Tax & Command Classification**: Tracks `script_source_read_sessions` alongside `sessions_read`, `ref_read_sessions`, and `probe_runs`. Distinguishes shell source-reading commands (`cat`, `Get-Content`, `head`, `sed`) and non-executing file ops (`Copy-Item`, `cp`, `git`) from actual interpreter probe runs (`node`, `python`, `bash`, `pwsh`, `npx`).
+- **Honest Coverage & Filtering**: Excludes dev/refactor sessions by default (toggleable via `--include-dev`), recovers JSON `exit_code: 2` despite PowerShell 5.1 exit-code folding, isolates out-of-window (`< cutoffMs`) logs so stale files never taint current metrics, and exits `2` (`incomplete_coverage`) whenever `scopes_skipped > 0` or `unparsed_lines > 0`.
+
+---
+
+## 6. Production Lessons Preserved (`v0.1.0` – `v0.2.0`)
 
 1. **Windows Node `.cmd`/`.bat` `EINVAL` Trap**: On Windows (especially Node 24+), invoking `.cmd` / `.bat` shims directly via `execFileSync` throws `EINVAL`. Use `execSafe()` (`src/discovery.mjs`) which wraps `.cmd`/`.bat` invocations through `cmd.exe /d /s /c`.
 2. **Non-Array `not_for` Trap in `router_overrides.json`**: A single string `"not_for": "..."` previously got silently ignored by `Array.isArray(...)`. `src/overrides.mjs` emits explicit `override_warnings` (surfaced by `doctor` and `sync`) and coerces non-empty strings so rules never vanish silently.
-3. **Third-Party Auto-Resurrecting Skills**: Plugin managers overwrite global `SKILL.md` files on upgrade. Never patch third-party `SKILL.md` files directly — keep custom `domain`, `aka`, and `not_for` guards in `router_overrides.json`.
+3. **Third-Party Auto-Resurrecting Skills**: Plugin managers overwrite global `SKILL.md` files on upgrade. Never patch third-party `SKILL.md` files directly — keep custom `domain`, `aka`, `not_for`, and per-skill `max_bytes` / `max_lines` guards in `router_overrides.json`.
 4. **Bilingual & Sibling Brand-Token Self-Penalty**: Pure English skills can lose to bilingual siblings unless `aka` aliases are added, and citing a sibling skill like `(use codex-collab)` in `not_for` can penalize the skill itself on `codex`. Stage 2 strips `(use ...)` hints and excludes the candidate's own slug tokens from `not_for` scoring.
 5. **Large Repo `--api-only` Mode**: In `examples/oss-eval`, huge repositories support `--api-only` / `--no-clone`, returning exit `2` with explicit `scopes_skipped` instead of forcing multi-GB clones.
-6. **Windows PowerShell 5.1 Compatibility**: Cross-platform docs and scripts avoid `&&` chaining (unsupported in PS 5.1) and avoid bare `curl` (which aliases `Invoke-WebRequest`), preferring Node built-ins or `curl.exe`.
+6. **Windows PowerShell 5.1 Compatibility**: Cross-platform docs and scripts avoid `&&` chaining (unsupported in PS 5.1), avoid bare `curl` (which aliases `Invoke-WebRequest`), use UTF-8 `--out <file>` instead of `>` redirection (avoids UTF-16LE BOM), read JSON top-level `exit_code` (shells may collapse `exit 2` to `1`), and never append `< $null` / `< /dev/null` to synchronous `skill-plumb inspect`.
+7. **Zero-Token Publishing via GitHub Actions OIDC**: `.github/workflows/publish.yml` uses `permissions: id-token: write`, Node 24, and `npm >= 11.5.1` to run `npm test` and `npm publish --provenance --access public` via npm Trusted Publishing without long-lived `NPM_TOKEN` secrets.
