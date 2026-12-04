@@ -148,9 +148,10 @@ We explicitly tested where deterministic probes and two-stage routing **fail to 
 *(From a cloned repository, you can replace `npx skill-plumb` with `node bin/skill-plumb.mjs`.)*
 
 ```bash
-# 1. Read-only ecosystem audit (human table or --json)
+# 1. Read-only ecosystem audit (skills + MCP paths/schema budgets; table or --json)
 npx skill-plumb doctor
 npx skill-plumb doctor --skills-dir ./skills --no-mcp --json
+npx skill-plumb doctor --mcp-schema-dir ~/.gemini/antigravity/mcp --max-mcp-tools 15 --max-mcp-bytes 12000
 
 # 2. Scaffold a skill (modes: full | lite | ops)
 npx skill-plumb scaffold \
@@ -173,7 +174,7 @@ npx skill-plumb sync
 npx skill-plumb init-plugin --format plugin --out ./skill-plumb-router
 npx skill-plumb init-plugin --format agents-md --out ./AGENTS.md
 
-# 6. Read-only usage & distrust-tax telemetry across local session logs
+# 6. Read-only skill & MCP usage / distrust-tax telemetry across local session logs
 npx skill-plumb stats --days 14
 npx skill-plumb stats --adapter auto --json --out stats.json
 ```

@@ -176,7 +176,83 @@ try {
   assert.equal(badMaxDoc.exitCode, 2);
   assert.ok(badMaxDoc.result.findings.some((f) => f.kind === 'override_schema_warning' && f.field === 'max_bytes'));
 
-  console.log('test_doctor.mjs PASSED (7/7)');
+  // 8. MCP binary path check, schema budget audit, cache observation check & explicit --mcp-schema-dir validation
+  const mcpAuditSkills = path.join(tmp, 'mcp-audit-skills');
+  fs.mkdirSync(mcpAuditSkills, { recursive: true });
+  const existingExe = path.join(tmp, 'fake-node.exe');
+  fs.writeFileSync(existingExe, 'stub');
+  const existingEntry = path.join(tmp, 'server.mjs');
+  fs.writeFileSync(existingEntry, 'export {};\n');
+  const missingChrome = path.join(tmp, 'missing-chromium.exe');
+
+  const mcpAuditCfg = path.join(tmp, 'mcp-audit.json');
+  fs.writeFileSync(mcpAuditCfg, JSON.stringify({
+    mcpServers: {
+      playwright: {
+        command: existingExe,
+        args: [existingEntry, '--executable-path', missingChrome],
+      },
+      unloaded: {
+        command: existingExe,
+        args: [existingEntry],
+      },
+      disabledSrv: {
+        disabled: true,
+        command: path.join(tmp, 'never-checked.exe'),
+      },
+    },
+  }, null, 2));
+
+  const mcpSchemaCache = path.join(tmp, 'mcp-schema-cache');
+  const pwSchemaDir = path.join(mcpSchemaCache, 'playwright');
+  fs.mkdirSync(pwSchemaDir, { recursive: true });
+  for (let i = 0; i < 16; i++) {
+    fs.writeFileSync(path.join(pwSchemaDir, `tool_${i}.json`), JSON.stringify({ name: `tool_${i}`, desc: 'x'.repeat(200) }));
+  }
+
+  const mcpAuditOvr = path.join(tmp, 'mcp-audit-ovr.json');
+  fs.writeFileSync(mcpAuditOvr, JSON.stringify({
+    overrides: {
+      'mcp:playwright': { domain: 'web_media', not_for: ['Local CDP session reuse (use browser-cdp)'] },
+      'mcp:unloaded': { domain: 'general', not_for: ['Unrelated tasks'] },
+      'mcp:disabledSrv': { domain: 'general', not_for: ['Disabled'] },
+    },
+  }, null, 2));
+
+  const mcpAuditDoc = runDoctor({
+    skillsDirs: [mcpAuditSkills],
+    mcpCfgPath: mcpAuditCfg,
+    mcpSchemaDir: mcpSchemaCache,
+    overridesPath: mcpAuditOvr,
+  });
+  assert.equal(mcpAuditDoc.exitCode, 2);
+  assert.equal(mcpAuditDoc.result.summary.mcp_broken_paths_count, 1, 'missing --executable-path caught, disabledSrv skipped');
+  assert.equal(mcpAuditDoc.result.summary.mcp_schema_bloated_count, 1, '16 tools exceeds default 15-tool budget');
+  assert.equal(mcpAuditDoc.result.summary.mcp_not_observed_in_cache_count, 1, 'unloaded server flagged as not observed in cache');
+  assert.ok(mcpAuditDoc.result.findings.some((f) => f.kind === 'mcp_broken_path' && f.skill === 'mcp:playwright'));
+  assert.ok(mcpAuditDoc.result.findings.some((f) => f.kind === 'mcp_schema_bloated' && f.skill === 'mcp:playwright'));
+  assert.ok(mcpAuditDoc.result.findings.some((f) => f.kind === 'mcp_not_observed_in_cache' && f.skill === 'mcp:unloaded'));
+  const mcpReport = formatDoctorReport(mcpAuditDoc.result);
+  assert.match(mcpReport, /MCP Schema Footprint:/);
+  assert.match(mcpReport, /\| playwright \| 16 \|/);
+
+  // Empty/wiped schema cache directory MUST still flag every enabled configured MCP as not observed
+  const emptySchemaCache = path.join(tmp, 'empty-mcp-schema-cache');
+  fs.mkdirSync(emptySchemaCache, { recursive: true });
+  const emptyCacheDoc = runDoctor({
+    skillsDirs: [mcpAuditSkills],
+    mcpCfgPath: mcpAuditCfg,
+    mcpSchemaDir: emptySchemaCache,
+    overridesPath: mcpAuditOvr,
+  });
+  assert.equal(emptyCacheDoc.exitCode, 2);
+  assert.equal(emptyCacheDoc.result.summary.mcp_not_observed_in_cache_count, 2, 'empty schema cache must flag all enabled configured MCPs');
+
+  // Explicit nonexistent --mcp-schema-dir returns exitCode 1
+  const badSchemaDoc = runDoctor({ skillsDirs: [mcpAuditSkills], mcpCfgPath: mcpAuditCfg, mcpSchemaDir: path.join(tmp, 'no-such-cache') });
+  assert.equal(badSchemaDoc.exitCode, 1);
+
+  console.log('test_doctor.mjs PASSED (8/8)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

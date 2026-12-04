@@ -2,6 +2,22 @@
 
 All notable changes to `skill-plumb` will be documented in this file.
 
+## [0.3.0] - 2026-12-04
+
+### Added
+- **MCP config, binary & schema budget audits in `skill-plumb doctor` (`src/doctor.mjs`, `src/discovery.mjs`)**:
+  - `mcp_broken_path` (HIGH): Verifies absolute `command`, `--executable-path` (and binary flags), and entry script args for enabled MCP servers, with user-home path redaction (`~/`).
+  - `mcp_schema_bloated` (MEDIUM) & `MCP Schema Footprint` table: Scans host MCP schema caches (`--mcp-schema-dir`, `--max-mcp-tools 15`, `--max-mcp-bytes 12000`; auto-probing is disabled when an isolated `--mcp-cfg` is passed).
+  - `mcp_not_observed_in_cache` (LOW) & `mcp_schema_read_error` (MEDIUM): Compares enabled servers against same-host schema caches (including empty/wiped caches) and surfaces unreadable cache directories instead of swallowing errors.
+- **MCP usage & schema-read telemetry in `skill-plumb stats` (`src/stats.mjs`, `src/stats/adapters/antigravity.mjs`, `src/stats/adapters/codex.mjs`)**:
+  - Tracks `call_mcp_tool` / `list_resources` / `read_resource` (Antigravity) and `mcp__<server>__<tool>` (Codex) with tri-state `ok / errors / unknown` outcomes (missing outputs count as `unknown`, never `ok`).
+  - Tracks per-server MCP schema file reads (`schema_reads`, `schema_read_sessions`) and configured MCP servers unobserved within the scanned adapters/window (`unused_mcps`, `mcp_coverage_note`), honoring `--mcp-cfg` and `--no-mcp`.
+
+### Fixed
+- **Per-call window filtering & FIFO `call_id` pairing (`antigravity.mjs`, `codex.mjs`)**: Associates tool calls with outputs before applying per-call timestamp window filtering (`cutoffMs`), gates `isDevSession` detection on the same `inWindow` predicate so stale dev turns never exclude recent usage in long-lived sessions, and pairs duplicate `call_id`s FIFO.
+- **Conservative chained multi-probe exit-code attribution (`antigravity.mjs`, `codex.mjs`)**: Marks probes inside a single chained command invoking multiple skill scripts as `exitCode: null` (`other/unknown`) instead of misattributing the first JSON `exit_code` to subsequent probes.
+- **Per-command flag validation (`bin/skill-plumb.mjs`)**: Rejects `doctor`-only flags (`--mcp-schema-dir`, `--max-mcp-tools`, `--max-mcp-bytes`) with exit `1` when passed to non-`doctor` subcommands.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

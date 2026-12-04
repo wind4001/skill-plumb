@@ -118,6 +118,31 @@ export function discoverMcpConfig({ mcpCfgPath = undefined, noMcp = false, cwd =
   return null;
 }
 
+export function discoverMcpSchemaDir({
+  mcpSchemaDir = undefined,
+  noMcp = false,
+  explicitMcpCfg = false,
+  mcpCfgPath = null,
+  cwd = process.cwd(),
+} = {}) {
+  if (noMcp || mcpSchemaDir === null) return { path: null, host: null, explicit: false };
+  if (typeof mcpSchemaDir === 'string') {
+    if (!mcpSchemaDir.trim()) return { path: '', host: 'explicit', explicit: true };
+    return { path: path.resolve(cwd, mcpSchemaDir), host: 'explicit', explicit: true };
+  }
+  // Never probe developer's live host schema cache when caller passed an isolated fixture --mcp-cfg
+  if (explicitMcpCfg) return { path: null, host: null, explicit: false };
+
+  const home = os.homedir();
+  const agyCache = path.join(home, '.gemini', 'antigravity', 'mcp');
+  const normCfg = mcpCfgPath ? mcpCfgPath.replace(/\\/g, '/').toLowerCase() : '';
+  const cfgIsAntigravity = !normCfg || normCfg.endsWith('/.gemini/config/mcp_config.json');
+  if (cfgIsAntigravity && fs.existsSync(agyCache) && fs.statSync(agyCache).isDirectory()) {
+    return { path: agyCache, host: 'antigravity', explicit: false };
+  }
+  return { path: null, host: null, explicit: false };
+}
+
 export function discoverOverridesPath({ overridesPath = null, cwd = process.cwd() } = {}) {
   if (typeof overridesPath === 'string') {
     return overridesPath.trim() ? path.resolve(cwd, overridesPath) : '';

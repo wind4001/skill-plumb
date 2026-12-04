@@ -148,9 +148,10 @@ Suggested router_overrides.json snippet (zero-invasion fix):
 *(在已克隆源码仓内也可把 `npx skill-plumb` 替换为 `node bin/skill-plumb.mjs`。)*
 
 ```bash
-# 1. 只读健康体检（表格输出 或 --json）
+# 1. 只读健康体检（Skills + MCP 坏路径与 Schema 预算；表格输出 或 --json）
 npx skill-plumb doctor
 npx skill-plumb doctor --skills-dir ./skills --no-mcp --json
+npx skill-plumb doctor --mcp-schema-dir ~/.gemini/antigravity/mcp --max-mcp-tools 15 --max-mcp-bytes 12000
 
 # 2. 生成新 Skill 骨架（支持 full | lite | ops）
 npx skill-plumb scaffold \
@@ -173,7 +174,7 @@ npx skill-plumb sync
 npx skill-plumb init-plugin --format plugin --out ./skill-plumb-router
 npx skill-plumb init-plugin --format agents-md --out ./AGENTS.md
 
-# 6. 只读统计本地会话中的技能使用与“不信任税”指标
+# 6. 只读统计本地会话中的 Skill 与 MCP 使用量、报错与“不信任税 / Schema 翻阅税”
 npx skill-plumb stats --days 14
 npx skill-plumb stats --adapter auto --json --out stats.json
 ```

@@ -24,9 +24,9 @@ const PKG_PATH = path.resolve(HERE, '..', 'package.json');
 
 function getVersion() {
   try {
-    return JSON.parse(fs.readFileSync(PKG_PATH, 'utf8')).version || '0.2.0';
+    return JSON.parse(fs.readFileSync(PKG_PATH, 'utf8')).version || '0.3.0';
   } catch {
-    return '0.2.0';
+    return '0.3.0';
   }
 }
 
@@ -61,29 +61,35 @@ Global / Common Options:
 
 function printSubHelp(cmd) {
   const helps = {
-    doctor: `Usage: skill-plumb doctor [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--max-lines 150] [--max-bytes 9000] [--json] [--out <file>]`,
+    doctor: `Usage: skill-plumb doctor [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--mcp-schema-dir <dir>] [--max-mcp-tools 15] [--max-mcp-bytes 12000] [--overrides <file>] [--domains <file>] [--max-lines 150] [--max-bytes 9000] [--json] [--out <file>]`,
     scaffold: `Usage: skill-plumb scaffold --name <slug> --domain <domain> --summary "<desc>" [--mode full|lite|ops] [--out-dir <dir>] [--out <file>] [--skills-dir <dir>]... [--use-when "<trigger>"] [--not-for "<exclusions>"] [--dry-run] [--force]`,
     gate: `Usage: skill-plumb gate <skill_dir> [--mode auto|full|lite] [--max-lines 150] [--max-bytes 9000] [--skills-dir <dir>]... [--overrides <file>] [--domains <file>] [--catalog <file>] [--check-mirror <dir>] [--no-mcp] [--skip-routing] [--skip-verify] [--no-sync] [--out <file>]`,
     sync: `Usage: skill-plumb sync [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
     brief: `Usage: skill-plumb brief [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
     list: `Usage: skill-plumb list <domain> [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
     inspect: `Usage: skill-plumb inspect "<query>" [--domain <d>] [--limit 5] [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
-    stats: `Usage: skill-plumb stats [--days 14] [--adapter auto|antigravity|codex] [--logs-dir <dir>]... [--skills-dir <dir>]... [--include-dev] [--json] [--out <file>]`,
+    stats: `Usage: skill-plumb stats [--days 14] [--adapter auto|antigravity|codex] [--logs-dir <dir>]... [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--include-dev] [--json] [--out <file>]`,
     'init-plugin': `Usage: skill-plumb init-plugin [--out-dir <dir_or_file>] [--out <file>] [--format plugin|agents-md] [--force] [--dry-run]`,
   };
   console.log(helps[cmd] || helps.doctor);
 }
 
 const VALUE_FLAGS = new Set([
-  '--skills-dir', '--mcp-cfg', '--overrides', '--domains', '--catalog', '--out', '--out-dir',
+  '--skills-dir', '--mcp-cfg', '--mcp-schema-dir', '--overrides', '--domains', '--catalog', '--out', '--out-dir',
   '--name', '--domain', '--summary', '--use-when', '--not-for', '--mode',
-  '--max-lines', '--max-bytes', '--limit', '--format', '--check-mirror',
+  '--max-lines', '--max-bytes', '--max-mcp-tools', '--max-mcp-bytes', '--limit', '--format', '--check-mirror',
   '--days', '--adapter', '--logs-dir',
 ]);
 
+const DOCTOR_ONLY_FLAGS = new Set([
+  '--mcp-schema-dir', '--max-mcp-tools', '--max-mcp-bytes',
+]);
+
 function assignValueFlag(opts, flag, val) {
+  if (DOCTOR_ONLY_FLAGS.has(flag)) opts.doctorOnlyFlags.push(flag);
   if (flag === '--skills-dir') opts.skillsDirs.push(val);
   else if (flag === '--mcp-cfg') opts.mcpCfgPath = val;
+  else if (flag === '--mcp-schema-dir') opts.mcpSchemaDir = val;
   else if (flag === '--overrides') opts.overridesPath = val;
   else if (flag === '--domains') opts.domainsPath = val;
   else if (flag === '--catalog') opts.catalogPath = val;
@@ -97,6 +103,8 @@ function assignValueFlag(opts, flag, val) {
   else if (flag === '--mode') opts.mode = val;
   else if (flag === '--max-lines') opts.maxLines = Number(val);
   else if (flag === '--max-bytes') opts.maxBytes = Number(val);
+  else if (flag === '--max-mcp-tools') opts.maxMcpTools = Number(val);
+  else if (flag === '--max-mcp-bytes') opts.maxMcpBytes = Number(val);
   else if (flag === '--limit') opts.limit = Number(val);
   else if (flag === '--format') opts.format = val;
   else if (flag === '--check-mirror') opts.checkMirror = val;
@@ -109,6 +117,7 @@ function parseSubArgs(argv) {
   const opts = {
     skillsDirs: [],
     logsDirs: [],
+    doctorOnlyFlags: [],
     pos: [],
     help: false,
     json: false,
@@ -221,13 +230,19 @@ if (opts.help) {
   printSubHelp(cmd);
   process.exit(0);
 }
+if (cmd !== 'doctor' && opts.doctorOnlyFlags.length > 0) {
+  emitJsonAndExit(1, {
+    exit_code: 1,
+    error: `Unsupported flag(s) for "${cmd}": ${opts.doctorOnlyFlags.join(', ')} (supported only by "doctor")`,
+  });
+}
 
 if (cmd === 'doctor') {
   if (opts.pos.length > 0) {
     emitJsonAndExit(1, { exit_code: 1, scan_completed: false, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
   }
-  if (!isPositiveIntOption(opts.maxLines) || !isPositiveIntOption(opts.maxBytes)) {
-    emitJsonAndExit(1, { exit_code: 1, scan_completed: false, error: '--max-lines and --max-bytes must be positive integers' });
+  if (!isPositiveIntOption(opts.maxLines) || !isPositiveIntOption(opts.maxBytes) || !isPositiveIntOption(opts.maxMcpTools) || !isPositiveIntOption(opts.maxMcpBytes)) {
+    emitJsonAndExit(1, { exit_code: 1, scan_completed: false, error: '--max-lines, --max-bytes, --max-mcp-tools, and --max-mcp-bytes must be positive integers' });
   }
   const out = runDoctor(opts);
   if (out.exitCode === 1) emitJsonAndExit(1, { exit_code: 1, scan_completed: false, error: out.error });

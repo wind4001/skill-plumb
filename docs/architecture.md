@@ -58,16 +58,17 @@ All probes must enforce:
 
 ---
 
-## 5. Read-Only Usage & Distrust-Tax Telemetry (`skill-plumb stats`)
+## 5. Read-Only Skill & MCP Telemetry (`skill-plumb stats`) & MCP Audits (`doctor`)
 
 `skill-plumb stats` audits real session telemetry without modifying logs or registries:
-- **Pluggable Adapters (`src/stats/adapters/antigravity.mjs`, `codex.mjs`)**: Scans local session transcripts across `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.gemini/config/skills`.
-- **Distrust-Tax & Command Classification**: Tracks `script_source_read_sessions` alongside `sessions_read`, `ref_read_sessions`, and `probe_runs`. Distinguishes shell source-reading commands (`cat`, `Get-Content`, `head`, `sed`) and non-executing file ops (`Copy-Item`, `cp`, `git`) from actual interpreter probe runs (`node`, `python`, `bash`, `pwsh`, `npx`).
-- **Honest Coverage & Filtering**: Excludes dev/refactor sessions by default (toggleable via `--include-dev`), recovers JSON `exit_code: 2` despite PowerShell 5.1 exit-code folding, isolates out-of-window (`< cutoffMs`) logs so stale files never taint current metrics, and exits `2` (`incomplete_coverage`) whenever `scopes_skipped > 0` or `unparsed_lines > 0`.
+- **Pluggable Adapters (`src/stats/adapters/antigravity.mjs`, `codex.mjs`)**: Scans local session transcripts across `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.gemini/config/skills`, plus MCP tool calls (`call_mcp_tool` / `list_resources` / `read_resource` and `mcp__<server>__<tool>`) and Antigravity MCP schema reads.
+- **Distrust-Tax, Tri-State MCP Status & Command Classification**: Tracks `script_source_read_sessions` alongside `sessions_read`, `ref_read_sessions`, `probe_runs`, and per-MCP `ok / errors / unknown` + `schema_reads`. Distinguishes shell source-reading commands (`cat`, `Get-Content`, `head`, `sed`) and non-executing file ops (`Copy-Item`, `cp`, `git`) from actual interpreter probe runs, and marks multi-probe chained commands conservatively as `unknown`.
+- **Honest Coverage & Per-Call Windowing**: Associates tool calls with outputs (FIFO per `call_id` on Codex) before filtering by per-call timestamp (`cutoffMs`)—including dev-session signals—recovers JSON `exit_code: 2` despite PowerShell 5.1 exit-code folding, isolates out-of-window logs, scopes unobserved MCPs strictly to scanned adapters/windows, and exits `2` (`incomplete_coverage`) whenever `scopes_skipped > 0` or `unparsed_lines > 0`.
+- **Read-Only MCP Audits (`doctor`)**: Checks enabled MCP servers for broken absolute `command` / `--executable-path` / entry script paths (`mcp_broken_path`, home-redacted), schema budget bloat (`mcp_schema_bloated`), unreadable cache errors (`mcp_schema_read_error`), and same-host cache observation gaps (`mcp_not_observed_in_cache`) while preserving hermetic isolation when explicit `--mcp-cfg` fixtures are supplied.
 
 ---
 
-## 6. Production Lessons Preserved (`v0.1.0` – `v0.2.0`)
+## 6. Production Lessons Preserved (`v0.1.0` – `v0.3.0`)
 
 1. **Windows Node `.cmd`/`.bat` `EINVAL` Trap**: On Windows (especially Node 24+), invoking `.cmd` / `.bat` shims directly via `execFileSync` throws `EINVAL`. Use `execSafe()` (`src/discovery.mjs`) which wraps `.cmd`/`.bat` invocations through `cmd.exe /d /s /c`.
 2. **Non-Array `not_for` Trap in `router_overrides.json`**: A single string `"not_for": "..."` previously got silently ignored by `Array.isArray(...)`. `src/overrides.mjs` emits explicit `override_warnings` (surfaced by `doctor` and `sync`) and coerces non-empty strings so rules never vanish silently.

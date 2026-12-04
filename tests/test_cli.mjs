@@ -155,7 +155,16 @@ try {
   assert.equal(gateEisdir.status, 1);
   assert.match(JSON.parse(gateEisdir.stderr).error, /Failed to write --out/);
 
-  console.log('test_cli.mjs PASSED (7/7)');
+  // 8. Doctor-only flags must be rejected by non-doctor subcommands
+  const badStatsFlag = runCli(['stats', '--mcp-schema-dir', existingDir]);
+  assert.equal(badStatsFlag.status, 1);
+  assert.match(JSON.parse(badStatsFlag.stderr).error, /Unsupported flag\(s\) for "stats"/);
+
+  const badGateFlag = runCli(['gate', path.join(skillsDir, 'lockfile-cve-check'), '--max-mcp-tools', '20']);
+  assert.equal(badGateFlag.status, 1);
+  assert.match(JSON.parse(badGateFlag.stderr).error, /Unsupported flag\(s\) for "gate"/);
+
+  console.log('test_cli.mjs PASSED (8/8)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

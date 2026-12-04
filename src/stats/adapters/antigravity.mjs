@@ -9,10 +9,25 @@ import path from 'node:path';
 const SKILL_ROOTS = '(?:\\.agents|\\.claude|\\.codex|\\.gemini\\/config)\\/skills';
 const SKILL_FILE_RE = new RegExp(`${SKILL_ROOTS}\\/([a-zA-Z0-9_-]+)\\/(.+)$`, 'i');
 const SKILL_SCRIPT_GLOBAL_RE = new RegExp(`${SKILL_ROOTS}\\/([a-zA-Z0-9_-]+)\\/((?:scripts\\/)?[^\\s"'\`;|&]+\\.(?:mjs|js|py|sh|ps1))`, 'gi');
+const MCP_SCHEMA_FILE_RE = /\.gemini\/antigravity\/mcp\/([a-zA-Z0-9_-]+)\/(.+)$/i;
+const MCP_ERROR_RE = /Encountered error in step execution|###\s*Error\b|Tool execution failed|MCP error\b|"isError"\s*:\s*true|^\s*Error:/im;
 const DEV_EDIT_RE = new RegExp(`${SKILL_ROOTS}\\/|(?:^|\\/)skill-plumb\\/`, 'i');
 const READ_CMD_RE = /^(?:cat|type|head|tail|less|more|sed|awk|grep|rg|findstr|get-content|gc|select-string|nl)\b/i;
 const NON_EXEC_CMD_RE = /^(?:cp|copy|copy-item|mv|move|move-item|rm|del|remove-item|ls|dir|get-childitem|git|chmod|attrib|icacls|stat|test-path|sha256sum|get-filehash)\b/i;
 const EXEC_RUNNER_RE = /\b(?:node|node\.exe|python|python3|py|bash|sh|pwsh|powershell|npx|bun|deno)\b/i;
+
+function classifyMcpStatus(outContent) {
+  if (!outContent || !outContent.trim()) return 'unknown';
+  if (MCP_ERROR_RE.test(outContent)) return 'error';
+  return 'ok';
+}
+
+function parseLineTimestampMs(obj) {
+  const iso = obj?.created_at || obj?.timestamp || '';
+  if (!iso) return NaN;
+  const ms = Date.parse(String(iso));
+  return Number.isFinite(ms) ? ms : NaN;
+}
 
 function extractShellSegment(cmd, matchIdx) {
   const before = cmd.slice(0, matchIdx);
@@ -137,9 +152,14 @@ export const antigravityAdapter = {
       };
     }
 
-    const createdIso = String(parsedLines[0]?.created_at || '');
-    const createdMs = createdIso ? Date.parse(createdIso) : NaN;
-    if (Number.isFinite(createdMs) && createdMs < cutoffMs) {
+    let maxTsMs = NaN;
+    for (const obj of parsedLines) {
+      const ts = parseLineTimestampMs(obj);
+      if (Number.isFinite(ts) && (!Number.isFinite(maxTsMs) || ts > maxTsMs)) {
+        maxTsMs = ts;
+      }
+    }
+    if (Number.isFinite(maxTsMs) && maxTsMs < cutoffMs) {
       return { session: null, outOfWindow: true, totalLines: 0, unparsedLines: 0 };
     }
 
@@ -151,9 +171,15 @@ export const antigravityAdapter = {
     let hasGateOrScaffold = false;
     let inspectCalls = 0;
     const probeCalls = [];
+    const mcpCalls = [];
+    const mcpSchemaReads = [];
+    let currentTsMs = NaN;
 
     for (let i = 0; i < parsedLines.length; i++) {
       const obj = parsedLines[i];
+      const lineTs = parseLineTimestampMs(obj);
+      if (Number.isFinite(lineTs)) currentTsMs = lineTs;
+
       if (!firstUser && obj?.type === 'USER_INPUT') {
         const c = String(obj.content || '');
         const m = c.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
@@ -161,6 +187,7 @@ export const antigravityAdapter = {
       }
 
       if (!Array.isArray(obj?.tool_calls)) continue;
+      // Associate outputs BEFORE applying per-step window filtering
       const genericOutputs = [];
       for (let j = i + 1; j < parsedLines.length && genericOutputs.length < obj.tool_calls.length; j++) {
         const nextObj = parsedLines[j];
@@ -169,32 +196,31 @@ export const antigravityAdapter = {
           genericOutputs.push(String(nextObj.content || ''));
         }
       }
+
+      const inWindow = !Number.isFinite(currentTsMs) || currentTsMs >= cutoffMs;
+
       obj.tool_calls.forEach((tc, idx) => {
+        if (!inWindow) return;
         const name = tc?.name || '';
         const args = tc?.args || {};
         const outContent = genericOutputs[idx] || '';
 
-        if (name === 'read_file' || name === 'view_file') {
-          const p = unquoteArg(args.Path || args.AbsolutePath).replace(/\\/g, '/');
-          const m = p.match(SKILL_FILE_RE);
-          if (m) {
-            const [, sk, rel] = m;
-            if (/^SKILL\.md$/i.test(rel)) skillsRead.add(sk);
-            else if (/^references\//i.test(rel)) refReadSkills.add(sk);
-            else if (/^scripts\//i.test(rel) || /^verify_/i.test(rel)) scriptSourceReadSkills.add(sk);
-          }
-        } else if (name === 'edit_file' || name === 'write_file' || name === 'replace_file_content') {
+        if (name === 'edit_file' || name === 'write_file' || name === 'replace_file_content') {
           const p = unquoteArg(args.Path || args.TargetFile).replace(/\\/g, '/');
           if (DEV_EDIT_RE.test(p)) hasSkillEdit = true;
-        } else if (name === 'run_command') {
+          return;
+        }
+        if (name === 'run_command') {
           const cmd = unquoteArg(args.CommandLine);
           const normCmd = cmd.replace(/\\/g, '/');
-          if (/skill-plumb(?:\.mjs)?\s+inspect\b/i.test(normCmd)) {
-            inspectCalls++;
-          } else if (/skill-plumb(?:\.mjs)?\s+(?:gate|scaffold|doctor)\b/i.test(normCmd)) {
+          if (/skill-plumb(?:\.mjs)?\s+(?:gate|scaffold|doctor)\b/i.test(normCmd)) {
             hasGateOrScaffold = true;
           }
+          if (/skill-plumb(?:\.mjs)?\s+inspect\b/i.test(normCmd)) {
+            inspectCalls++;
+          }
           SKILL_SCRIPT_GLOBAL_RE.lastIndex = 0;
+          const execMatches = [];
           for (const sm of normCmd.matchAll(SKILL_SCRIPT_GLOBAL_RE)) {
             const sk = sm[1];
             const rel = sm[2];
@@ -205,12 +231,47 @@ export const antigravityAdapter = {
             } else if (NON_EXEC_CMD_RE.test(seg)) {
               continue;
             } else if (EXEC_RUNNER_RE.test(seg)) {
-              probeCalls.push({
-                skill: sk,
-                exitCode: extractProbeExitCode(outContent),
-              });
+              execMatches.push(sk);
             }
           }
+          if (execMatches.length === 1) {
+            probeCalls.push({
+              skill: execMatches[0],
+              exitCode: extractProbeExitCode(outContent),
+            });
+          } else if (execMatches.length > 1) {
+            // Multiple probes in one chained shell command cannot be reliably attributed by position
+            for (const sk of execMatches) {
+              probeCalls.push({ skill: sk, exitCode: null });
+            }
+          }
+          return;
+        }
+
+        if (!inWindow) return;
+
+        if (name === 'read_file' || name === 'view_file') {
+          const p = unquoteArg(args.Path || args.AbsolutePath).replace(/\\/g, '/');
+          const m = p.match(SKILL_FILE_RE);
+          if (m) {
+            const [, sk, rel] = m;
+            if (/^SKILL\.md$/i.test(rel)) skillsRead.add(sk);
+            else if (/^references\//i.test(rel)) refReadSkills.add(sk);
+            else if (/^scripts\//i.test(rel) || /^verify_/i.test(rel)) scriptSourceReadSkills.add(sk);
+            return;
+          }
+          const mm = p.match(MCP_SCHEMA_FILE_RE);
+          if (mm) {
+            mcpSchemaReads.push({ server: mm[1] });
+          }
+        } else if (name === 'call_mcp_tool' || name === 'list_resources' || name === 'read_resource') {
+          const server = unquoteArg(args.ServerName) || 'unknown';
+          const tool = name === 'call_mcp_tool' ? (unquoteArg(args.ToolName) || 'unknown') : name;
+          mcpCalls.push({
+            server,
+            tool,
+            status: classifyMcpStatus(outContent),
+          });
         }
       });
     }
@@ -230,6 +291,8 @@ export const antigravityAdapter = {
         scriptSourceReadSkills: [...scriptSourceReadSkills],
         inspectCalls,
         probeCalls,
+        mcpCalls,
+        mcpSchemaReads,
       },
       totalLines: rawLines.length,
       unparsedLines,

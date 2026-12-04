@@ -1,6 +1,6 @@
 {
   "name": "skill-plumb",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency engineering suite for Agent Skills (SKILL.md): thin contracts, 0/1/2 probes, black-box gating, and zero-invasion two-stage routing.",
   "type": "module",
   "license": "MIT",

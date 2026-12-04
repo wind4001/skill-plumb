@@ -17,8 +17,102 @@ import {
   parseDescription,
   resolveCatalogContext,
 } from './catalog.mjs';
-import { collectSkillEntries, realpathNative } from './discovery.mjs';
+import { collectSkillEntries, discoverMcpSchemaDir, realpathNative } from './discovery.mjs';
 import { findSkillUserPathLeaks, measureSkillMarkdown, stripFencedCodeBlocks } from './gate.mjs';
+
+const MCP_EXEC_FLAGS = new Set([
+  '--executable-path',
+  '--binary',
+  '--bin',
+  '--chrome-path',
+  '--chromium-path',
+]);
+const MCP_SCRIPT_EXT_RE = /\.(?:m?js|cjs|py|exe|cmd|bat|sh)$/i;
+
+function looksLikeAbsolutePath(val) {
+  if (typeof val !== 'string' || !val.trim()) return false;
+  return path.isAbsolute(val) || /^[a-zA-Z]:[\\/]/.test(val);
+}
+
+function collectMcpPathChecks(serverDef) {
+  const checks = [];
+  if (!serverDef || typeof serverDef !== 'object') return checks;
+  if (typeof serverDef.command === 'string' && looksLikeAbsolutePath(serverDef.command)) {
+    checks.push({ role: 'command', target: serverDef.command });
+  }
+  const args = Array.isArray(serverDef.args) ? serverDef.args : [];
+  let checkedEntryArg = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i] ?? '');
+    if (a.startsWith('--') && a.includes('=')) {
+      const eq = a.indexOf('=');
+      const flag = a.slice(0, eq).toLowerCase();
+      const val = a.slice(eq + 1);
+      if (MCP_EXEC_FLAGS.has(flag) && looksLikeAbsolutePath(val)) {
+        checks.push({ role: flag, target: val });
+      }
+      continue;
+    }
+    if (MCP_EXEC_FLAGS.has(a.toLowerCase()) && i + 1 < args.length) {
+      const val = String(args[++i] ?? '');
+      if (looksLikeAbsolutePath(val)) {
+        checks.push({ role: a.toLowerCase(), target: val });
+      }
+      continue;
+    }
+    if (!checkedEntryArg && !a.startsWith('-') && looksLikeAbsolutePath(a) && MCP_SCRIPT_EXT_RE.test(a)) {
+      checkedEntryArg = true;
+      checks.push({ role: 'entry_arg', target: a });
+    }
+  }
+  return checks;
+}
+
+function scanMcpSchemaCache(schemaDir) {
+  const servers = [];
+  const errors = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(schemaDir, { withFileTypes: true });
+  } catch (err) {
+    errors.push({ scope: 'schema_dir', reason: err.code || err.message });
+    return { servers, errors };
+  }
+  for (const ent of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!ent.isDirectory()) continue;
+    const dir = path.join(schemaDir, ent.name);
+    let files;
+    try {
+      files = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      errors.push({ scope: `server:${ent.name}`, reason: err.code || err.message });
+      continue;
+    }
+    let toolsCount = 0;
+    let schemaBytes = 0;
+    let instructionsBytes = 0;
+    for (const f of files) {
+      if (!f.isFile()) continue;
+      if (!f.name.endsWith('.json') && f.name !== 'instructions.md') continue;
+      try {
+        const st = fs.statSync(path.join(dir, f.name));
+        schemaBytes += st.size;
+        if (f.name === 'instructions.md') instructionsBytes = st.size;
+        else toolsCount++;
+      } catch (err) {
+        errors.push({ scope: `file:${ent.name}/${f.name}`, reason: err.code || err.message });
+      }
+    }
+    servers.push({
+      server: ent.name,
+      tools_count: toolsCount,
+      schema_bytes: schemaBytes,
+      instructions_bytes: instructionsBytes,
+      est_tokens: Math.ceil(schemaBytes / 4),
+    });
+  }
+  return { servers, errors };
+}
 
 function isWithinRoot(rootReal, targetReal) {
   const rel = path.relative(rootReal, targetReal);
@@ -52,6 +146,8 @@ export function runDoctor(opts = {}) {
   const maxLines = opts.maxLines ?? 150;
   const maxBytes = opts.maxBytes ?? 9000;
   const maxFenceLines = opts.maxFenceLines ?? 35;
+  const maxMcpTools = opts.maxMcpTools ?? 15;
+  const maxMcpBytes = opts.maxMcpBytes ?? 12000;
 
   let ctx;
   let catalog;
@@ -60,6 +156,19 @@ export function runDoctor(opts = {}) {
     catalog = buildLiveCatalog(opts);
   } catch (err) {
     return { exitCode: 1, error: err.message };
+  }
+
+  const schemaInfo = discoverMcpSchemaDir({
+    mcpSchemaDir: opts.mcpSchemaDir,
+    noMcp: Boolean(opts.noMcp),
+    explicitMcpCfg: typeof opts.mcpCfgPath === 'string',
+    mcpCfgPath: ctx.mcpCfgPath,
+    cwd: ctx.cwd,
+  });
+  if (!opts.noMcp && schemaInfo.explicit) {
+    if (!schemaInfo.path || !fs.existsSync(schemaInfo.path) || !fs.statSync(schemaInfo.path).isDirectory()) {
+      return { exitCode: 1, error: `MCP schema directory not found: ${opts.mcpSchemaDir}` };
+    }
   }
 
   const skillEntries = collectSkillEntries(ctx.skillDirs);
@@ -222,6 +331,96 @@ export function runDoctor(opts = {}) {
     });
   }
 
+  // Read-only MCP binary/path & schema budget audits
+  let mcpBrokenPathsCount = 0;
+  let mcpSchemaBloatedCount = 0;
+  let mcpNotObservedCount = 0;
+  let mcpSchemas = [];
+  const enabledConfiguredMcps = [];
+
+  if (!opts.noMcp && ctx.mcpCfgPath && fs.existsSync(ctx.mcpCfgPath)) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(ctx.mcpCfgPath, 'utf8'));
+      const homeNorm = (process.env.USERPROFILE || process.env.HOME || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      const redactPath = (p) => {
+        const norm = String(p).replace(/\\/g, '/');
+        if (homeNorm && norm.toLowerCase().startsWith(homeNorm.toLowerCase() + '/')) {
+          return '~' + norm.slice(homeNorm.length);
+        }
+        return norm;
+      };
+      for (const mName of Object.keys(cfg.mcpServers || {}).sort()) {
+        const serverDef = cfg.mcpServers[mName] || {};
+        if (serverDef.disabled === true || serverDef.enabled === false) continue;
+        enabledConfiguredMcps.push(mName);
+        for (const chk of collectMcpPathChecks(serverDef)) {
+          if (!fs.existsSync(chk.target)) {
+            mcpBrokenPathsCount++;
+            findings.push({
+              kind: 'mcp_broken_path',
+              severity: 'high',
+              skill: `mcp:${mName}`,
+              entry_kind: 'mcp',
+              arg_role: chk.role,
+              missing_basename: path.basename(chk.target),
+              file: redactPath(ctx.mcpCfgPath),
+              detail: `Missing MCP path (${chk.role}): ${redactPath(chk.target)}`,
+            });
+          }
+        }
+      }
+    } catch { /* config JSON errors already surfaced by buildLiveCatalog */ }
+  }
+
+  if (!opts.noMcp && schemaInfo.path) {
+    const scanRes = scanMcpSchemaCache(schemaInfo.path);
+    mcpSchemas = scanRes.servers;
+    for (const se of scanRes.errors) {
+      findings.push({
+        kind: 'mcp_schema_read_error',
+        severity: 'medium',
+        skill: 'mcp:cache',
+        entry_kind: 'mcp',
+        scope: se.scope,
+        detail: `Failed to read MCP schema cache (${se.scope}): ${se.reason}`,
+      });
+    }
+    const cachedSet = new Set(mcpSchemas.map((m) => m.server));
+    for (const ms of mcpSchemas) {
+      if (ms.tools_count > maxMcpTools || ms.schema_bytes > maxMcpBytes) {
+        mcpSchemaBloatedCount++;
+        findings.push({
+          kind: 'mcp_schema_bloated',
+          severity: 'medium',
+          skill: `mcp:${ms.server}`,
+          entry_kind: 'mcp',
+          tools_count: ms.tools_count,
+          schema_bytes: ms.schema_bytes,
+          instructions_bytes: ms.instructions_bytes,
+          est_tokens: ms.est_tokens,
+          max_mcp_tools: maxMcpTools,
+          max_mcp_bytes: maxMcpBytes,
+          detail: `MCP schema exceeds budget (tools: ${ms.tools_count}/${maxMcpTools}, bytes: ${ms.schema_bytes}/${maxMcpBytes}, ~${ms.est_tokens} tok)`,
+        });
+      }
+    }
+    if (enabledConfiguredMcps.length > 0) {
+      for (const mName of enabledConfiguredMcps) {
+        if (!cachedSet.has(mName)) {
+          mcpNotObservedCount++;
+          findings.push({
+            kind: 'mcp_not_observed_in_cache',
+            severity: 'low',
+            skill: `mcp:${mName}`,
+            entry_kind: 'mcp',
+            cache_host: schemaInfo.host,
+            detail: `Configured MCP server "${mName}" not observed in ${schemaInfo.host} schema cache (may be unloaded, failed to start, or disabled at runtime)`,
+          });
+        }
+      }
+    }
+  }
+
   const suggestedOverridesObj = {};
   for (const c of crowdedList) {
     suggestedOverridesObj[c.name] = c.suggested_override;
@@ -236,12 +435,15 @@ export function runDoctor(opts = {}) {
       exit_meaning: exitCode === 0 ? 'healthy' : 'findings_detected',
       skill_dirs_scanned: ctx.skillDirs.map((d) => d.replace(/\\/g, '/')),
       mcp_config: ctx.mcpCfgPath ? ctx.mcpCfgPath.replace(/\\/g, '/') : null,
+      mcp_schema_dir: schemaInfo.path ? schemaInfo.path.replace(/\\/g, '/') : null,
+      mcp_schema_host: schemaInfo.host,
       overrides_path: ctx.overridesPath ? ctx.overridesPath.replace(/\\/g, '/') : null,
       domains_config: ctx.domainsRes.configPath ? ctx.domainsRes.configPath.replace(/\\/g, '/') : null,
       summary: {
         total_entries: catalog.length,
         skills_scanned: catalog.filter((x) => x.kind === 'skill').length,
         mcps_scanned: catalog.filter((x) => x.kind === 'mcp').length,
+        mcp_schemas_scanned: mcpSchemas.length,
         domains_active: domainCounts.size,
         findings_count: findings.length,
         missing_frontmatter_or_use_when_count: missingFrontmatterSkills.length,
@@ -250,8 +452,12 @@ export function runDoctor(opts = {}) {
         broken_links_count: brokenLinkSkills.reduce((acc, s) => acc + s.issues.length, 0),
         hardcoded_path_count: pathLeakSkills.length,
         override_warnings_count: overrideWarnings.length,
+        mcp_broken_paths_count: mcpBrokenPathsCount,
+        mcp_schema_bloated_count: mcpSchemaBloatedCount,
+        mcp_not_observed_in_cache_count: mcpNotObservedCount,
         solo_missing_not_for_count: soloMissingNotFor.length,
       },
+      mcp_schemas: mcpSchemas,
       findings,
       suggested_overrides: Object.keys(suggestedOverridesObj).length > 0
         ? {
@@ -280,6 +486,9 @@ export function formatDoctorReport(res) {
     ['Broken or escaping relative links', s.broken_links_count],
     ['Hardcoded personal user-home paths', s.hardcoded_path_count],
     ['Overrides schema warnings', s.override_warnings_count],
+    ['MCP broken command/executable paths', s.mcp_broken_paths_count ?? 0],
+    ['MCP bloated tool schemas (>15 tools or >12KB)', s.mcp_schema_bloated_count ?? 0],
+    ['MCP not observed in host schema cache', s.mcp_not_observed_in_cache_count ?? 0],
     ['Solo-domain missing Not-for (informational)', s.solo_missing_not_for_count],
   ];
 
@@ -287,6 +496,16 @@ export function formatDoctorReport(res) {
   lines.push('|---|---:|');
   for (const [label, count] of rows) {
     lines.push(`| ${label} | ${count} |`);
+  }
+
+  if (Array.isArray(res.mcp_schemas) && res.mcp_schemas.length > 0) {
+    lines.push('');
+    lines.push('MCP Schema Footprint:');
+    lines.push('| Server | Tools | Schema Bytes | Est. Tokens | Instructions |');
+    lines.push('|---|---:|---:|---:|---:|');
+    for (const ms of res.mcp_schemas) {
+      lines.push(`| ${ms.server} | ${ms.tools_count} | ${ms.schema_bytes} | ~${ms.est_tokens} | ${ms.instructions_bytes}B |`);
+    }
   }
 
   if (res.findings.length > 0) {

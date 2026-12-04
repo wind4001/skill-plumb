@@ -6,6 +6,7 @@ export {
   discoverSkillDirs,
   collectSkillEntries,
   discoverMcpConfig,
+  discoverMcpSchemaDir,
   discoverOverridesPath,
   defaultCachePath,
   findExecutable,

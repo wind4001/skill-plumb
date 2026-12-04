@@ -7,9 +7,16 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SKILL_PATH_GLOBAL_RE = /(?:(?:\.agents|\.claude|\.codex|\.gemini\/config)\/skills)\/([a-zA-Z0-9_-]+)\/([^\s"'`;|&]+)/gi;
+const MCP_ERROR_RE = /Encountered error in step execution|###\s*Error\b|Tool execution failed|MCP error\b|"isError"\s*:\s*true|^\s*Error:/im;
 const READ_CMD_RE = /^(?:cat|type|head|tail|less|more|sed|awk|grep|rg|findstr|get-content|gc|select-string|nl)\b/i;
 const NON_EXEC_CMD_RE = /^(?:cp|copy|copy-item|mv|move|move-item|rm|del|remove-item|ls|dir|get-childitem|git|chmod|attrib|icacls|stat|test-path)\b/i;
 const EXEC_RUNNER_RE = /\b(?:node|node\.exe|python|python3|py|bash|sh|pwsh|powershell|npx|bun|deno)\b/i;
+
+function classifyMcpStatus(hasOutput, outContent) {
+  if (!hasOutput || !outContent || !outContent.trim()) return 'unknown';
+  if (MCP_ERROR_RE.test(outContent)) return 'error';
+  return 'ok';
+}
 
 function extractShellSegment(text, matchIdx) {
   const before = text.slice(0, matchIdx);
@@ -91,16 +98,22 @@ export const codexAdapter = {
 
     const rawLines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
     let unparsedLines = 0;
-    let firstTsMs = NaN;
+    let maxTsMs = NaN;
+    let currentTsMs = NaN;
 
     const skillsRead = new Set();
     const refReadSkills = new Set();
     const scriptSourceReadSkills = new Set();
     const probeCalls = [];
-    const callOutputs = new Map();
-    const pendingCalls = [];
-    let inspectCalls = 0;
-    let hasDevSignal = false;
+    const mcpCalls = [];
+    const callOutputQueues = new Map();
+    const pendingProbes = [];
+    const pendingMcps = [];
+    const pendingSkillReads = [];
+    const pendingRefReads = [];
+    const pendingSrcReads = [];
+    const pendingInspects = [];
+    const pendingDevSignals = [];
 
     for (const line of rawLines) {
       let obj;
@@ -111,9 +124,13 @@ export const codexAdapter = {
         continue;
       }
 
-      if (!Number.isFinite(firstTsMs) && obj?.timestamp) {
-        const parsed = Date.parse(String(obj.timestamp));
-        if (Number.isFinite(parsed)) firstTsMs = parsed;
+      const rawTs = obj?.timestamp || obj?.created_at || '';
+      if (rawTs) {
+        const parsedTs = Date.parse(String(rawTs));
+        if (Number.isFinite(parsedTs)) {
+          currentTsMs = parsedTs;
+          if (!Number.isFinite(maxTsMs) || parsedTs > maxTsMs) maxTsMs = parsedTs;
+        }
       }
 
       const payload = obj?.payload && typeof obj.payload === 'object' ? obj.payload : obj;
@@ -121,7 +138,14 @@ export const codexAdapter = {
 
       if (pType === 'function_call_output' || pType === 'custom_tool_call_output') {
         const cid = payload?.call_id || obj?.call_id;
-        if (cid) callOutputs.set(cid, String(payload?.output || obj?.output || ''));
+        if (cid) {
+          let q = callOutputQueues.get(cid);
+          if (!q) {
+            q = [];
+            callOutputQueues.set(cid, q);
+          }
+          q.push(String(payload?.output ?? obj?.output ?? ''));
+        }
         continue;
       }
 
@@ -131,7 +155,19 @@ export const codexAdapter = {
         pType === 'tool_call';
       if (!isToolCall) continue;
 
-      const fnName = String(payload?.name || obj?.name || '').toLowerCase();
+      const callTsMs = currentTsMs;
+      const callId = payload?.call_id || obj?.call_id || null;
+      const rawName = String(payload?.name || obj?.name || '');
+      const fnName = rawName.toLowerCase();
+
+      if (fnName.startsWith('mcp__')) {
+        const parts = rawName.split('__');
+        const server = parts[1] || 'unknown';
+        const tool = parts.slice(2).join('__') || rawName;
+        pendingMcps.push({ server, tool, callId, callTsMs });
+        continue;
+      }
+
       const rawArg = payload?.arguments ?? payload?.input ?? obj?.arguments ?? '';
       let argStrings;
       if (typeof rawArg === 'string') {
@@ -153,48 +189,87 @@ export const codexAdapter = {
         if (/<skills>|Available skills:/i.test(normalizedText)) continue;
 
         if (/skill-plumb(?:\.mjs)?\s+inspect\b/i.test(normalizedText)) {
-          inspectCalls++;
+          pendingInspects.push(callTsMs);
         } else if (/skill-plumb(?:\.mjs)?\s+(?:gate|scaffold|doctor)\b/i.test(normalizedText)) {
-          hasDevSignal = true;
+          pendingDevSignals.push(callTsMs);
         }
 
         SKILL_PATH_GLOBAL_RE.lastIndex = 0;
+        const execMatches = [];
         for (const m of normalizedText.matchAll(SKILL_PATH_GLOBAL_RE)) {
           const sk = m[1];
           const rel = m[2];
           if (/^SKILL\.md$/i.test(rel)) {
-            if (/edit|write|patch/i.test(fnName)) hasDevSignal = true;
-            else skillsRead.add(sk);
+            if (/edit|write|patch/i.test(fnName)) pendingDevSignals.push(callTsMs);
+            else pendingSkillReads.push({ skill: sk, callTsMs });
           } else if (/^references\//i.test(rel)) {
-            refReadSkills.add(sk);
+            pendingRefReads.push({ skill: sk, callTsMs });
           } else if (/^(?:scripts\/|verify_)/i.test(rel)) {
             if (/exec|shell|bash|run|command/i.test(fnName)) {
               const seg = extractShellSegment(normalizedText, m.index);
               if (READ_CMD_RE.test(seg)) {
-                scriptSourceReadSkills.add(sk);
+                pendingSrcReads.push({ skill: sk, callTsMs });
               } else if (NON_EXEC_CMD_RE.test(seg)) {
                 continue;
               } else if (!/^verify_/i.test(rel) && EXEC_RUNNER_RE.test(seg)) {
-                pendingCalls.push({ skill: sk, callId: payload?.call_id || obj?.call_id || null });
+                execMatches.push(sk);
               }
             } else if (/read|view|cat|open/i.test(fnName)) {
-              scriptSourceReadSkills.add(sk);
+              pendingSrcReads.push({ skill: sk, callTsMs });
             }
+          }
+        }
+        if (execMatches.length === 1) {
+          pendingProbes.push({ skill: execMatches[0], callId, callTsMs, ambiguousMulti: false });
+        } else if (execMatches.length > 1) {
+          for (const sk of execMatches) {
+            pendingProbes.push({ skill: sk, callId: null, callTsMs, ambiguousMulti: true });
           }
         }
       }
     }
 
-    if (Number.isFinite(firstTsMs) && firstTsMs < cutoffMs) {
+    if (Number.isFinite(maxTsMs) && maxTsMs < cutoffMs) {
       return { session: null, outOfWindow: true, totalLines: 0, unparsedLines: 0 };
     }
 
-    for (const pc of pendingCalls) {
-      const out = pc.callId ? (callOutputs.get(pc.callId) || '') : '';
-      const jm = out.match(/"exit_code"\s*:\s*(\d+)/);
-      const em = out.match(/exit(?:ed)?(?:\s+with)?\s+code\s+(\d+)/i);
+    const inWindow = (ts) => !Number.isFinite(ts) || ts >= cutoffMs;
+    const consumeOutput = (cid) => {
+      if (!cid) return { hasOutput: false, output: '' };
+      const q = callOutputQueues.get(cid);
+      if (!q || q.length === 0) return { hasOutput: false, output: '' };
+      return { hasOutput: true, output: q.shift() };
+    };
+
+    let inspectCalls = 0;
+    for (const ts of pendingInspects) if (inWindow(ts)) inspectCalls++;
+    const hasDevSignal = pendingDevSignals.some((ts) => inWindow(ts));
+    for (const r of pendingSkillReads) if (inWindow(r.callTsMs)) skillsRead.add(r.skill);
+    for (const r of pendingRefReads) if (inWindow(r.callTsMs)) refReadSkills.add(r.skill);
+    for (const r of pendingSrcReads) if (inWindow(r.callTsMs)) scriptSourceReadSkills.add(r.skill);
+
+    // Associate outputs FIRST, then apply window filter by call start time
+    for (const pc of pendingProbes) {
+      const { output } = consumeOutput(pc.callId);
+      if (!inWindow(pc.callTsMs)) continue;
+      if (pc.ambiguousMulti) {
+        probeCalls.push({ skill: pc.skill, exitCode: null });
+        continue;
+      }
+      const jm = output.match(/"exit_code"\s*:\s*(\d+)/);
+      const em = output.match(/exit(?:ed)?(?:\s+with)?\s+code\s+(\d+)/i);
       const exitCode = jm ? Number(jm[1]) : (em ? Number(em[1]) : null);
       probeCalls.push({ skill: pc.skill, exitCode });
+    }
+
+    for (const mc of pendingMcps) {
+      const { hasOutput, output } = consumeOutput(mc.callId);
+      if (!inWindow(mc.callTsMs)) continue;
+      mcpCalls.push({
+        server: mc.server,
+        tool: mc.tool,
+        status: classifyMcpStatus(hasOutput, output),
+      });
     }
 
     return {
@@ -207,6 +282,8 @@ export const codexAdapter = {
         scriptSourceReadSkills: [...scriptSourceReadSkills],
         inspectCalls,
         probeCalls,
+        mcpCalls,
+        mcpSchemaReads: [],
       },
       totalLines: rawLines.length,
       unparsedLines,
