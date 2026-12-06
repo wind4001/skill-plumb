@@ -5,17 +5,26 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      release_only_tag:
+        description: 'Optional existing tag (e.g. v0.3.0) to backfill GitHub Release without re-publishing npm'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     permissions:
       id-token: write
-      contents: read
+      contents: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_only_tag || '' }}
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -23,13 +32,14 @@ jobs:
           node-version: '24'
 
       - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.release_only_tag != '') }}
         run: |
           npm install -g npm@latest
           node --version
           npm --version
 
       - name: Verify package version matches tag (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'workflow_dispatch' && inputs.release_only_tag != '') }}
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           PKG_VER="$(node -p "require('./package.json').version")"
@@ -39,7 +49,62 @@ jobs:
           fi
 
       - name: Run full test suite
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.release_only_tag != '') }}
         run: npm test
 
       - name: Publish to npm via Trusted Publishing (OIDC)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.release_only_tag != '') }}
         run: npm publish --provenance --access public
+
+      - name: Create GitHub Release from CHANGELOG.md
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_only_tag != '') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.release_only_tag) || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $RELEASE_TAG"
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $RELEASE_TAG already exists; skipping."
+            exit 0
+          fi
+
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          rm -f "$NOTES_FILE"
+
+          NOTES_FILE="$NOTES_FILE" node --input-type=module -e '
+            import fs from "node:fs";
+            const tag = process.env.RELEASE_TAG;
+            const ver = tag.replace(/^v/, "");
+            const repo = process.env.GITHUB_REPOSITORY || "wind4001/skill-plumb";
+            const raw = fs.existsSync("CHANGELOG.md") ? fs.readFileSync("CHANGELOG.md", "utf8") : "";
+            const headings = [...raw.matchAll(/^## \[([^\]]+)\].*$/gm)];
+            const idx = headings.findIndex((m) => m[1] === ver);
+            if (idx === -1) process.exit(0);
+            const start = headings[idx].index;
+            const end = idx + 1 < headings.length ? headings[idx + 1].index : raw.length;
+            const section = raw.slice(start, end).trim();
+            const prevVer = idx + 1 < headings.length ? headings[idx + 1][1] : null;
+            const lines = [
+              section,
+              "",
+              "### Install",
+              "```bash",
+              `npx skill-plumb@${ver} doctor`,
+              `npx skill-plumb@${ver} stats --days 14`,
+              "```",
+            ];
+            if (prevVer) {
+              lines.push("", `**Full Changelog**: https://github.com/${repo}/compare/v${prevVer}...${tag}`);
+            }
+            fs.writeFileSync(process.env.NOTES_FILE, lines.join("\n") + "\n", "utf8");
+          '
+
+          if [ -s "$NOTES_FILE" ]; then
+            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --notes-file "$NOTES_FILE" --verify-tag
+          else
+            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --generate-notes --verify-tag
+          fi
