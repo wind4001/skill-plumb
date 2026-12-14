@@ -59,13 +59,19 @@ export function stripFencedCodeBlocks(raw) {
   return out.join('\n');
 }
 
+export function estimateTextTokens(text) {
+  const s = String(text || '');
+  const chars = s.length;
+  const nonAsciiChars = (s.match(/[^\x00-\x7f]/g) || []).length;
+  const estTokens = Math.ceil((chars - nonAsciiChars) / 4 + nonAsciiChars * 0.8);
+  return { chars, nonAsciiChars, estTokens };
+}
+
 export function measureSkillMarkdown(raw) {
   const text = String(raw || '').replace(/^\uFEFF/, '');
   const lines = text.split(/\r?\n/);
   const bytes = Buffer.byteLength(text, 'utf8');
-  const chars = text.length;
-  const nonAsciiChars = (text.match(/[^\x00-\x7f]/g) || []).length;
-  const estTokens = Math.ceil((chars - nonAsciiChars) / 4 + nonAsciiChars * 0.8);
+  const { chars, nonAsciiChars, estTokens } = estimateTextTokens(text);
   let fenceChar = null;
   let fenceMinLen = 0;
   let fenceLen = 0;
@@ -399,6 +405,8 @@ export function runGate(opts = {}) {
         cwd: opts.cwd,
         skillsDirs: opts.skillsDirs,
         skillsDir: opts.skillsDir,
+        coldSkillsDirs: opts.coldSkillsDirs,
+        coldSkillsDir: opts.coldSkillsDir,
         mcpCfgPath: opts.mcpCfgPath,
         noMcp: opts.noMcp,
         overridesPath: opts.overridesPath,
@@ -463,6 +471,8 @@ export function runGate(opts = {}) {
       cwd: opts.cwd,
       skillsDirs: opts.skillsDirs,
       skillsDir: opts.skillsDir,
+      coldSkillsDirs: opts.coldSkillsDirs,
+      coldSkillsDir: opts.coldSkillsDir,
       mcpCfgPath: opts.mcpCfgPath,
       noMcp: opts.noMcp,
       overridesPath: opts.overridesPath,

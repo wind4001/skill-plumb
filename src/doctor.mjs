@@ -17,7 +17,7 @@ import {
   parseDescription,
   resolveCatalogContext,
 } from './catalog.mjs';
-import { collectSkillEntries, discoverMcpSchemaDir, realpathNative } from './discovery.mjs';
+import { collectTieredSkillEntries, discoverMcpSchemaDir, realpathNative } from './discovery.mjs';
 import { findSkillUserPathLeaks, measureSkillMarkdown, stripFencedCodeBlocks } from './gate.mjs';
 
 const MCP_EXEC_FLAGS = new Set([
@@ -171,7 +171,11 @@ export function runDoctor(opts = {}) {
     }
   }
 
-  const skillEntries = collectSkillEntries(ctx.skillDirs);
+  const tiered = collectTieredSkillEntries({
+    hotDirs: ctx.skillDirs,
+    coldDirs: ctx.coldSkillDirs,
+  });
+  const skillEntries = tiered.entries;
   const entryByName = new Map(skillEntries.map((e) => [e.name, e]));
   const crowdedList = buildCrowdedMissingNotFor(catalog);
   const crowdedByName = new Map(crowdedList.map((c) => [c.name, c]));
@@ -181,6 +185,14 @@ export function runDoctor(opts = {}) {
   }
 
   const findings = [];
+  const warnings = tiered.duplicates.map((dup) => ({
+    kind: 'duplicate_hot_cold_skill',
+    severity: 'warning',
+    skill: dup.name,
+    hot_file: dup.hot_md,
+    cold_file: dup.cold_md,
+    detail: `Skill "${dup.name}" exists in both hot and cold directories (hot wins); remove redundant copy at ${dup.cold_md}`,
+  }));
   const bloatedSkills = [];
   const brokenLinkSkills = [];
   const pathLeakSkills = [];
@@ -434,6 +446,7 @@ export function runDoctor(opts = {}) {
       exit_code: exitCode,
       exit_meaning: exitCode === 0 ? 'healthy' : 'findings_detected',
       skill_dirs_scanned: ctx.skillDirs.map((d) => d.replace(/\\/g, '/')),
+      cold_skill_dirs_scanned: ctx.coldSkillDirs.map((d) => d.replace(/\\/g, '/')),
       mcp_config: ctx.mcpCfgPath ? ctx.mcpCfgPath.replace(/\\/g, '/') : null,
       mcp_schema_dir: schemaInfo.path ? schemaInfo.path.replace(/\\/g, '/') : null,
       mcp_schema_host: schemaInfo.host,
@@ -442,10 +455,14 @@ export function runDoctor(opts = {}) {
       summary: {
         total_entries: catalog.length,
         skills_scanned: catalog.filter((x) => x.kind === 'skill').length,
+        hot_skills_scanned: tiered.hotEntries.length,
+        cold_skills_scanned: tiered.coldEntries.length,
         mcps_scanned: catalog.filter((x) => x.kind === 'mcp').length,
         mcp_schemas_scanned: mcpSchemas.length,
         domains_active: domainCounts.size,
         findings_count: findings.length,
+        warnings_count: warnings.length,
+        duplicate_hot_cold_count: tiered.duplicates.length,
         missing_frontmatter_or_use_when_count: missingFrontmatterSkills.length,
         bloated_count: bloatedSkills.length,
         crowded_missing_not_for_count: crowdedList.length,
@@ -459,6 +476,7 @@ export function runDoctor(opts = {}) {
       },
       mcp_schemas: mcpSchemas,
       findings,
+      warnings,
       suggested_overrides: Object.keys(suggestedOverridesObj).length > 0
         ? {
             _doc: 'Paste into router_overrides.json to fix crowded-domain collisions without modifying SKILL.md',
@@ -474,8 +492,14 @@ export function formatDoctorReport(res) {
   const lines = [];
   lines.push(`SkillPlumb Doctor — ${res.exit_code === 0 ? 'HEALTHY' : 'ISSUES FOUND'} (exit ${res.exit_code})`);
   lines.push(`Dirs scanned (${res.skill_dirs_scanned.length}): ${res.skill_dirs_scanned.join(', ') || '(none)'}`);
+  if (Array.isArray(res.cold_skill_dirs_scanned) && res.cold_skill_dirs_scanned.length > 0) {
+    lines.push(`Cold dirs scanned (${res.cold_skill_dirs_scanned.length}): ${res.cold_skill_dirs_scanned.join(', ')}`);
+  }
+  const tierPart = s.cold_skills_scanned > 0
+    ? `${s.skills_scanned} skills (${s.hot_skills_scanned} hot, ${s.cold_skills_scanned} cold)`
+    : `${s.skills_scanned} skills`;
   lines.push(
-    `Entries: ${s.total_entries} (${s.skills_scanned} skills, ${s.mcps_scanned} MCPs across ${s.domains_active} domains)`
+    `Entries: ${s.total_entries} (${tierPart}, ${s.mcps_scanned} MCPs across ${s.domains_active} domains)`
   );
   lines.push('');
 
@@ -489,6 +513,7 @@ export function formatDoctorReport(res) {
     ['MCP broken command/executable paths', s.mcp_broken_paths_count ?? 0],
     ['MCP bloated tool schemas (>15 tools or >12KB)', s.mcp_schema_bloated_count ?? 0],
     ['MCP not observed in host schema cache', s.mcp_not_observed_in_cache_count ?? 0],
+    ['Duplicate hot/cold skills (non-blocking warning)', s.duplicate_hot_cold_count ?? 0],
     ['Solo-domain missing Not-for (informational)', s.solo_missing_not_for_count],
   ];
 
@@ -513,6 +538,14 @@ export function formatDoctorReport(res) {
     lines.push('Findings:');
     for (const f of res.findings) {
       lines.push(`- [${f.severity.toUpperCase()}] ${f.skill} (${f.kind}): ${f.detail}`);
+    }
+  }
+
+  if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+    lines.push('');
+    lines.push('Warnings (non-blocking):');
+    for (const w of res.warnings) {
+      lines.push(`- [WARNING] ${w.skill} (${w.kind}): ${w.detail}`);
     }
   }
 

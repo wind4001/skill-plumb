@@ -18,9 +18,9 @@
 
 **SkillPlumb（技准）** 是一套零外部依赖的 Node.js（`>= 20`）CLI，专门从底层重构这套用法：
 - **把可重复的客观环境检查下沉为零依赖 `0/1/2` 本地脚本**，`SKILL.md` 只留 1 页判断契约（`<= 150` 行），不再靠模型肉眼猜结果。
-- **两段式路由 `inspect` 治理 50–100+ 技能库**：按域粗筛再减去 `Not for` 惩罚，扫描量砍掉 ~91%，简单改文案直接返回 `NONE`。
+- **两段式路由 `inspect` + 冷热双库分层（`~/.agents/skills-cold`）**：按域粗筛再减去 `Not for` 惩罚，扫描量砍掉 ~91%，简单改文案直接返回 `NONE`；低频 Skill 可迁入跨宿主中立冷库并由 `brief --cold-index` 生成极简冷域导航块，大幅压低首轮冷启动 Token。
 - **用外置 `router_overrides.json` 零侵入修第三方冲突**：不改上游 `SKILL.md` 一个字节，插件升级不丢失。
-- **用 `doctor` / `scaffold` / `gate` / `stats` 管好全生命周期**：自动适配 Claude Code、Codex、Antigravity、Gemini CLI 与 `.agents/skills`。
+- **用 `doctor` / `scaffold` / `gate` / `stats --cache` 管好全生命周期**：自动适配 Claude Code、Codex、Antigravity、Gemini CLI 与 `.agents/skills`，并跨宿主量化缓存命中率、空闲衰减曲线与热转冷候选。
 
 ---
 
@@ -164,18 +164,20 @@ npx skill-plumb scaffold \
 # 3. 执行 6 道黑盒门禁验收
 npx skill-plumb gate ./.agents/skills/env-diff-audit
 
-# 4. 两段式路由查询与域浏览
+# 4. 两段式路由查询、域浏览与冷库域导航生成（~/.agents/skills-cold）
 npx skill-plumb brief
+npx skill-plumb brief --cold-index
 npx skill-plumb list deploy
 npx skill-plumb inspect "compare .env against .env.example before deploy" --limit 3
 npx skill-plumb sync
 
-# 5. 生成跨宿主路由规范插件或 AGENTS.md 片段
+# 5. 生成跨宿主路由规范插件或 AGENTS.md 片段（可选嵌入冷域导航）
 npx skill-plumb init-plugin --format plugin --out ./skill-plumb-router
-npx skill-plumb init-plugin --format agents-md --out ./AGENTS.md
+npx skill-plumb init-plugin --format agents-md --include-cold-index --out ./AGENTS.md
 
-# 6. 只读统计本地会话中的 Skill 与 MCP 使用量、报错与“不信任税 / Schema 翻阅税”
+# 6. 只读统计本地会话中的 Skill、MCP 与 Prompt 缓存命中/冷启动体检
 npx skill-plumb stats --days 14
+npx skill-plumb stats --cache --days 14 --out stats-cache.json
 npx skill-plumb stats --adapter auto --json --out stats.json
 ```
 

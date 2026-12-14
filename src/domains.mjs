@@ -68,7 +68,7 @@ export const DEFAULT_DOMAINS = {
   },
   meta_collab: {
     brief: 'Skill authoring/reviewing/gating, multi-agent collaboration, CLI wrappers & memory consolidation',
-    priors: 'create skill author scaffold gate review skill-creator skill-reviewer codex cli subagent collab memory consolidate capture 做skill 创建skill 评审skill 协作 子代理 沉淀',
+    priors: 'create skill author scaffold gate review skill-creator skill-reviewer codex cli subagent collab memory consolidate capture 做skill 创建skill 评审skill 审skill 规范 踩坑 经验 协作 子代理 沉淀',
     namePatterns: [/^(?:skill-|codex-|grok-|hermes-|kimi-|review-skills|capture|memory-)/i],
     textPatterns: [/\b(?:codex|skill|skills|scaffold|d-gate|capture|subagent|collab|cli|memory)\b|(?:沉淀|智能体|协作|做skill|创建skill|评审skill)/i],
   },

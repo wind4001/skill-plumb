@@ -1,17 +1,22 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   buildLiveCatalog,
+  collectTieredSkillEntries,
   detectDirectNoTool,
+  discoverColdSkillDirs,
   execSafe,
   extractRoutingClauses,
   loadDomainsConfig,
   loadOrSyncCatalog,
   parseDescription,
+  runBrief,
   runInspect,
+  runList,
   scoreTwoStage,
   syncLiveCatalog,
 } from '../src/index.mjs';
@@ -347,7 +352,171 @@ try {
   assert.equal(immClauses.hasNotFor, true);
   assert.match(immClauses.notFor[0], /early exploration/);
 
-  console.log('test_router.mjs PASSED (15/15)');
+  // 16. Hot/cold two-tier discovery, hermetic isolation, hot precedence, fingerprint sync, inspect cold load_hint & cold index
+  const tierWs = path.join(tmp, 'tier-ws');
+  const hotDir = path.join(tierWs, '.agents', 'skills');
+  const defaultColdDir = path.join(tierWs, '.agents', 'skills-cold');
+  const explicitColdDir = path.join(tmp, 'custom-cold-skills');
+  const tierCatFile = path.join(tmp, 'tier-catalog.json');
+  fs.mkdirSync(path.join(hotDir, 'hot-core'), { recursive: true });
+  fs.mkdirSync(path.join(hotDir, 'shared-dup'), { recursive: true });
+  fs.mkdirSync(path.join(defaultColdDir, 'default-cold-only'), { recursive: true });
+  fs.mkdirSync(path.join(explicitColdDir, 'shared-dup'), { recursive: true });
+  fs.mkdirSync(path.join(explicitColdDir, 'cold-novel-writer'), { recursive: true });
+  fs.mkdirSync(path.join(explicitColdDir, 'cold-docker-portal'), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(hotDir, 'hot-core', 'SKILL.md'),
+    '---\nname: hot-core\nx-domain: repo\ndescription: "Core hot repo helper. Use when auditing repo commits. Not for novel writing."\n---\n# Hot\n'
+  );
+  fs.writeFileSync(
+    path.join(hotDir, 'shared-dup', 'SKILL.md'),
+    '---\nname: shared-dup\nx-domain: db\ndescription: "Hot version wins. Use when checking hot postgres migrations. Not for docker."\n---\n# Hot Dup\n'
+  );
+  fs.writeFileSync(
+    path.join(defaultColdDir, 'default-cold-only', 'SKILL.md'),
+    '---\nname: default-cold-only\nx-domain: docs_io\ndescription: "Default cold skill. Use when converting slides. Not for git."\n---\n# Default Cold\n'
+  );
+  fs.writeFileSync(
+    path.join(explicitColdDir, 'shared-dup', 'SKILL.md'),
+    '---\nname: shared-dup\nx-domain: db\ndescription: "Shadowed cold version. Use when checking shadowed cold copy. Not for docker."\n---\n# Cold Dup\n'
+  );
+  fs.writeFileSync(
+    path.join(explicitColdDir, 'cold-novel-writer', 'SKILL.md'),
+    '---\nname: cold-novel-writer\nx-domain: general\ndescription: "长篇连载网文写作。Use when 写长篇连载小说大纲与章节。Not for 代码审计。"\n---\n# Cold Novel\n'
+  );
+  fs.writeFileSync(
+    path.join(explicitColdDir, 'cold-docker-portal', 'SKILL.md'),
+    '---\nname: cold-docker-portal\nx-domain: deploy\ndescription: "Multi-app Docker portal hosting. Use when deploying multi-app docker tar portal. Not for novel writing."\n---\n# Cold Docker\n'
+  );
+
+  // Hermetic isolation: explicit --skills-dir without --cold-skills-dir must NOT probe cwd/.agents/skills-cold or host ~/.agents/skills-cold
+  assert.deepEqual(discoverColdSkillDirs({ hasExplicitHot: true, cwd: tierWs }), []);
+  const isolatedHotOnly = buildLiveCatalog({ skillsDirs: [hotDir], cwd: tierWs, noMcp: true, overridesPath: ovrFile });
+  assert.equal(isolatedHotOnly.some((x) => x.name === 'default-cold-only'), false, 'explicit hot dir must not leak cwd/.agents/skills-cold');
+  assert.ok(isolatedHotOnly.every((x) => x.tier === 'hot'));
+
+  // Default auto-probe (isolated HOME) discovers BOTH <cwd>/.agents/skills-cold and ~/.agents/skills-cold
+  const isolatedHome = path.join(tmp, 'tier-isolated-home');
+  const homeColdSkillDir = path.join(isolatedHome, '.agents', 'skills-cold', 'home-cold-skill');
+  fs.mkdirSync(homeColdSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(homeColdSkillDir, 'SKILL.md'),
+    '---\nname: home-cold-skill\nx-domain: sec\ndescription: "Home cold sec scanner. Use when scanning secrets. Not for novel."\n---\n'
+  );
+  const autoDiscOut = execFileSync(
+    'node',
+    [
+      '-e',
+      `import { buildLiveCatalog } from ${JSON.stringify(new URL('../src/index.mjs', import.meta.url).href)}; const cat = buildLiveCatalog({ cwd: process.argv[1], noMcp: true, overridesPath: process.argv[2] }); console.log(JSON.stringify(cat.map((x) => ({ name: x.name, tier: x.tier }))));`,
+      tierWs,
+      ovrFile,
+    ],
+    { encoding: 'utf8', env: { ...process.env, HOME: isolatedHome, USERPROFILE: isolatedHome } }
+  );
+  const autoDiscParsed = JSON.parse(autoDiscOut);
+  assert.ok(autoDiscParsed.some((x) => x.name === 'hot-core' && x.tier === 'hot'));
+  assert.ok(autoDiscParsed.some((x) => x.name === 'default-cold-only' && x.tier === 'cold'));
+  assert.ok(autoDiscParsed.some((x) => x.name === 'home-cold-skill' && x.tier === 'cold'));
+
+  // Hot-tier precedence + duplicate recording + same realMd no-duplicate check
+  const tieredCheck = collectTieredSkillEntries({ hotDirs: [hotDir], coldDirs: [explicitColdDir] });
+  assert.equal(tieredCheck.duplicates.length, 1);
+  assert.equal(tieredCheck.duplicates[0].name, 'shared-dup');
+  assert.equal(tieredCheck.entries.find((e) => e.name === 'shared-dup')?.tier, 'hot');
+  const sameRootCheck = collectTieredSkillEntries({ hotDirs: [hotDir], coldDirs: [hotDir] });
+  assert.equal(sameRootCheck.duplicates.length, 0, 'identical realMd across hot/cold must NOT be flagged as duplicate');
+
+  // Catalog, fingerprint refresh on cold changes, brief/list/inspect cold metadata
+  const tierOpts = {
+    skillsDirs: [hotDir],
+    coldSkillsDirs: [explicitColdDir],
+    noMcp: true,
+    overridesPath: ovrFile,
+    outFile: tierCatFile,
+  };
+  const briefRes = runBrief(tierOpts);
+  assert.equal(briefRes.exitCode, 0);
+  assert.equal(briefRes.result.hot_skills, 2);
+  assert.equal(briefRes.result.cold_skills, 2);
+
+  const listDeploy = runList('deploy', tierOpts);
+  assert.equal(listDeploy.exitCode, 0);
+  assert.equal(listDeploy.result.items[0].tier, 'cold');
+  assert.ok(fs.existsSync(listDeploy.result.items[0].skill_md));
+
+  const coldInspect = runInspect('写长篇连载小说大纲与章节', tierOpts);
+  assert.equal(coldInspect.exitCode, 0);
+  assert.equal(coldInspect.result.predicted, 'general/cold-novel-writer');
+  assert.equal(coldInspect.result.predicted_tier, 'cold');
+  assert.equal(coldInspect.result.load_hint, 'cold_skill_read_md');
+  assert.ok(fs.existsSync(coldInspect.result.predicted_skill_md));
+  assert.equal(coldInspect.result.top_k[0].tier, 'cold');
+  assert.equal(coldInspect.result.top_k[0].skill_md, coldInspect.result.predicted_skill_md);
+
+  // Cold-dir mutation triggers automatic fingerprint sync
+  fs.mkdirSync(path.join(explicitColdDir, 'cold-new-added'), { recursive: true });
+  fs.writeFileSync(
+    path.join(explicitColdDir, 'cold-new-added', 'SKILL.md'),
+    '---\nname: cold-new-added\nx-domain: eval\ndescription: "Evaluate OSS repos. Use when vetting third-party OSS. Not for novel."\n---\n'
+  );
+  const briefAfterColdAdd = runBrief(tierOpts);
+  assert.equal(briefAfterColdAdd.result.auto_synced, true, 'adding a skill to cold dir must refresh catalog fingerprint');
+  assert.equal(briefAfterColdAdd.result.cold_skills, 3);
+
+  // brief --cold-index renders bounded markdown with markers + graceful empty block
+  const coldIdxRes = runBrief({ ...tierOpts, coldIndex: true });
+  assert.equal(coldIdxRes.exitCode, 0);
+  assert.equal(coldIdxRes.result.cold_skills_count, 3);
+  assert.match(coldIdxRes.result.markdown, /<!-- SKILL_PLUMB_COLD_INDEX_START -->/);
+  assert.match(coldIdxRes.result.markdown, /<!-- SKILL_PLUMB_COLD_INDEX_END -->/);
+  assert.match(coldIdxRes.result.markdown, /--cold-skills-dir/);
+
+  const emptyColdIdx = runBrief({ skillsDirs: [hotDir], noMcp: true, overridesPath: ovrFile, outFile: path.join(tmp, 'empty-cold-cat.json'), coldIndex: true });
+  assert.equal(emptyColdIdx.exitCode, 0);
+  assert.equal(emptyColdIdx.result.cold_skills_count, 0);
+  assert.match(emptyColdIdx.result.markdown, /No cold-tier skills indexed/);
+
+  // 17. Meta-skill 'skill' token recall & CJK pronoun stop-grams prevent colloquial misrouting
+  const metaCatalog = [
+    {
+      id: 'meta_collab/skill-reviewer',
+      name: 'skill-reviewer',
+      domain: 'meta_collab',
+      kind: 'skill',
+      purpose: 'Review skill quality and Plan-D compliance.',
+      use_when: 'auditing existing skills quality and specs',
+      not_for: ['审查小说剧情漏洞（use story-review）'],
+      aka: ['审skill', 'skill规范', 'skill质量'],
+      entry: 'skill:skill-reviewer',
+    },
+    {
+      id: 'general/resume-helper',
+      name: 'resume-helper',
+      domain: 'general',
+      kind: 'skill',
+      purpose: 'Optimize architect resumes.',
+      use_when: '优化架构师简历',
+      not_for: ['小说导入'],
+      aka: ['简历', '改简历'],
+      entry: 'skill:resume-helper',
+    },
+    {
+      id: 'general/story-import',
+      name: 'story-import',
+      domain: 'general',
+      kind: 'skill',
+      purpose: 'Import existing novel drafts.',
+      use_when: '把我的书导进来反向解析',
+      not_for: ['简历优化'],
+      aka: ['导入小说'],
+      entry: 'skill:story-import',
+    },
+  ];
+  assert.equal(scoreTwoStage(metaCatalog, '审一下这个skill写的规范吗').predicted, 'meta_collab/skill-reviewer');
+  assert.equal(scoreTwoStage(metaCatalog, '改一下我的简历').predicted, 'general/resume-helper');
+
+  console.log('test_router.mjs PASSED (17/17)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildLiveCatalog, renderColdIndexMarkdown, resolveCatalogContext } from './catalog.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_TMPL_DIR = path.resolve(HERE, '..', 'templates', 'plugin');
@@ -16,7 +17,41 @@ export function runInitPlugin(opts = {}) {
 
   const cwd = opts.cwd || process.cwd();
   const pluginJson = fs.readFileSync(path.join(PLUGIN_TMPL_DIR, 'plugin.json'), 'utf8');
-  const agentsMd = fs.readFileSync(path.join(PLUGIN_TMPL_DIR, 'rules', 'AGENTS.md'), 'utf8');
+  let agentsMd = fs.readFileSync(path.join(PLUGIN_TMPL_DIR, 'rules', 'AGENTS.md'), 'utf8');
+
+  const hasExplicitCold = Boolean(
+    (Array.isArray(opts.coldSkillsDirs) && opts.coldSkillsDirs.length > 0) || opts.coldSkillsDir
+  );
+  // INVARIANT: embedding cold-tier index into AGENTS.md is strictly explicit opt-in via --include-cold-index.
+  const wantColdIndex = Boolean(opts.includeColdIndex);
+  let coldIndexEmbedded = false;
+  let coldSkillsCount = 0;
+
+  if (wantColdIndex || hasExplicitCold) {
+    const ctx = resolveCatalogContext({ ...opts, cwd, noMcp: true });
+    if (ctx.skillsDirError) return { exitCode: 1, error: ctx.skillsDirError };
+    if (ctx.coldSkillsDirError) return { exitCode: 1, error: ctx.coldSkillsDirError };
+    if (wantColdIndex) {
+      const cat = buildLiveCatalog({ ...opts, cwd, noMcp: true });
+      const domainsMap = buildLiveCatalog.lastMeta?.domains;
+      const extraColdDirs = ctx.explicitColdSkills
+        ? ctx.coldSkillDirs.map((d) => {
+            const rel = path.relative(cwd, d);
+            return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : d;
+          })
+        : [];
+      const rendered = renderColdIndexMarkdown(cat, domainsMap, {
+        cliPrefix: 'npx --yes skill-plumb',
+        extraColdDirs,
+        cwd,
+      });
+      coldSkillsCount = rendered.cold_skills_count;
+      if (rendered.cold_skills_count > 0) {
+        agentsMd = agentsMd.trimEnd() + '\n\n' + rendered.markdown + '\n';
+        coldIndexEmbedded = true;
+      }
+    }
+  }
 
   const planned = [];
   let targetRoot;
@@ -54,14 +89,20 @@ export function runInitPlugin(opts = {}) {
     }
   }
 
+  const res = {
+    initialized: !opts.dryRun,
+    dry_run: Boolean(opts.dryRun),
+    format,
+    target: targetRoot.replace(/\\/g, '/'),
+    files: planned.map((f) => f.abs.replace(/\\/g, '/')),
+  };
+  if (wantColdIndex || hasExplicitCold) {
+    res.cold_index_embedded = coldIndexEmbedded;
+    res.cold_skills_count = coldSkillsCount;
+  }
+
   return {
     exitCode: 0,
-    result: {
-      initialized: !opts.dryRun,
-      dry_run: Boolean(opts.dryRun),
-      format,
-      target: targetRoot.replace(/\\/g, '/'),
-      files: planned.map((f) => f.abs.replace(/\\/g, '/')),
-    },
+    result: res,
   };
 }

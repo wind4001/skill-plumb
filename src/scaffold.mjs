@@ -46,6 +46,8 @@ export function runScaffold(opts = {}) {
       cwd: opts.cwd,
       skillsDirs: opts.skillsDirs,
       skillsDir: opts.skillsDir,
+      coldSkillsDirs: opts.coldSkillsDirs,
+      coldSkillsDir: opts.coldSkillsDir,
       allowMissingSkillsDir: true,
       mcpCfgPath: opts.mcpCfgPath,
       noMcp: opts.noMcp,

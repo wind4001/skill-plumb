@@ -18,9 +18,9 @@ Most `SKILL.md` files today mix fragile bash snippets, prose reminders ("remembe
 
 **SkillPlumb** is a zero-dependency Node.js (`>= 20`) CLI built to fix that architecture from the ground up:
 - **Shrink `SKILL.md` to a 1-page judgment contract** (`<= 150` lines) while moving repeatable environment checks into **zero-dependency `0/1/2` Node probes** that never silently hide gaps.
-- **Route 50–100+ skills in two stages (`inspect`)** — cutting scanned candidates by ~91% and returning `NONE` on trivial local edits.
+- **Route 50–100+ skills in two stages (`inspect`) & hot/cold tiers (`~/.agents/skills-cold`)** — cut scanned candidates by ~91%, return `NONE` on trivial local edits, and offload rarely used skills into a host-neutral cold tier with a compact `brief --cold-index` block to slash cold-start prompt tokens.
 - **Fix third-party skill collisions without editing upstream files** via external `router_overrides.json` (SHA-256 byte-identical preservation).
-- **Audit, scaffold, gate, and measure (`doctor`, `scaffold`, `gate`, `stats`)** every skill across Claude Code, Codex, Antigravity, Gemini CLI, and `.agents/skills`.
+- **Audit, scaffold, gate, and measure (`doctor`, `scaffold`, `gate`, `stats --cache`)** every skill, MCP server, and prompt-cache hit/miss profile across Claude Code, Codex, Antigravity, Gemini CLI, and `.agents/skills`.
 
 ---
 
@@ -164,18 +164,20 @@ npx skill-plumb scaffold \
 # 3. Validate all 6 gates on a skill directory
 npx skill-plumb gate ./.agents/skills/env-diff-audit
 
-# 4. Route queries & inspect domains
+# 4. Route queries, inspect domains & generate a compact cold-tier index (~/.agents/skills-cold)
 npx skill-plumb brief
+npx skill-plumb brief --cold-index
 npx skill-plumb list deploy
 npx skill-plumb inspect "compare .env against .env.example before deploy" --limit 3
 npx skill-plumb sync
 
-# 5. Generate a portable routing-rule plugin or AGENTS.md snippet
+# 5. Generate a portable routing-rule plugin or AGENTS.md snippet (opt-in cold index)
 npx skill-plumb init-plugin --format plugin --out ./skill-plumb-router
-npx skill-plumb init-plugin --format agents-md --out ./AGENTS.md
+npx skill-plumb init-plugin --format agents-md --include-cold-index --out ./AGENTS.md
 
-# 6. Read-only skill & MCP usage / distrust-tax telemetry across local session logs
+# 6. Read-only skill, MCP & prompt-cache telemetry across local session logs
 npx skill-plumb stats --days 14
+npx skill-plumb stats --cache --days 14 --out stats-cache.json
 npx skill-plumb stats --adapter auto --json --out stats.json
 ```
 

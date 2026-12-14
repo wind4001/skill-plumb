@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const SKILL_ROOTS = '(?:\\.agents|\\.claude|\\.codex|\\.gemini\\/config)\\/skills';
+const SKILL_ROOTS = '(?:\\.agents|\\.claude|\\.codex|\\.gemini\\/config)\\/skills(?:-cold)?';
 const SKILL_FILE_RE = new RegExp(`${SKILL_ROOTS}\\/([a-zA-Z0-9_-]+)\\/(.+)$`, 'i');
 const SKILL_SCRIPT_GLOBAL_RE = new RegExp(`${SKILL_ROOTS}\\/([a-zA-Z0-9_-]+)\\/((?:scripts\\/)?[^\\s"'\`;|&]+\\.(?:mjs|js|py|sh|ps1))`, 'gi');
 const MCP_SCHEMA_FILE_RE = /\.gemini\/antigravity\/mcp\/([a-zA-Z0-9_-]+)\/(.+)$/i;
@@ -164,6 +164,7 @@ export const antigravityAdapter = {
     }
 
     let firstUser = '';
+    let hasUserInput = false;
     const skillsRead = new Set();
     const refReadSkills = new Set();
     const scriptSourceReadSkills = new Set();
@@ -173,17 +174,59 @@ export const antigravityAdapter = {
     const probeCalls = [];
     const mcpCalls = [];
     const mcpSchemaReads = [];
+    const llmTurns = [];
+    let checkpointCount = 0;
+    let pendingCheckpoint = false;
     let currentTsMs = NaN;
 
     for (let i = 0; i < parsedLines.length; i++) {
       const obj = parsedLines[i];
       const lineTs = parseLineTimestampMs(obj);
       if (Number.isFinite(lineTs)) currentTsMs = lineTs;
+      const stepInWindow = !Number.isFinite(currentTsMs) || currentTsMs >= cutoffMs;
 
-      if (!firstUser && obj?.type === 'USER_INPUT') {
-        const c = String(obj.content || '');
-        const m = c.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-        firstUser = (m ? m[1] : c).replace(/\s+/g, ' ').trim().slice(0, 140);
+      if (obj?.type === 'USER_INPUT') {
+        hasUserInput = true;
+        if (!firstUser) {
+          const c = String(obj.content || '');
+          const m = c.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+          firstUser = (m ? m[1] : c).replace(/\s+/g, ' ').trim().slice(0, 140);
+        }
+      }
+
+      if (obj?.type === 'CHECKPOINT') {
+        pendingCheckpoint = true;
+        if (stepInWindow) checkpointCount++;
+        continue;
+      }
+
+      if (obj?.type === 'PLANNER_RESPONSE') {
+        const hasTokenFields =
+          obj.input_tokens !== undefined || obj.cache_read_tokens !== undefined;
+        if (hasTokenFields) {
+          const rawIn = Number(obj.input_tokens ?? 0);
+          const rawCache = Number(obj.cache_read_tokens ?? 0);
+          const rawOut = Number(obj.output_tokens ?? 0);
+          const uncachedTokens = Number.isFinite(rawIn) ? Math.max(0, rawIn) : 0;
+          const cachedTokens = Number.isFinite(rawCache) ? Math.max(0, rawCache) : 0;
+          const totalPromptTokens = uncachedTokens + cachedTokens;
+          if (totalPromptTokens > 0) {
+            const turnTsMs = Number.isFinite(lineTs) ? lineTs : currentTsMs;
+            const turnInWindow = !Number.isFinite(turnTsMs) || turnTsMs >= cutoffMs;
+            llmTurns.push({
+              tsMs: turnTsMs,
+              ts: obj.created_at || obj.timestamp || (Number.isFinite(turnTsMs) ? new Date(turnTsMs).toISOString() : null),
+              model: typeof obj.model === 'string' ? obj.model.trim() : '',
+              uncachedTokens,
+              cachedTokens,
+              totalPromptTokens,
+              outputTokens: Number.isFinite(rawOut) ? Math.max(0, rawOut) : 0,
+              afterCheckpoint: pendingCheckpoint,
+              inWindow: turnInWindow,
+            });
+            pendingCheckpoint = false;
+          }
+        }
       }
 
       if (!Array.isArray(obj?.tool_calls)) continue;
@@ -286,6 +329,8 @@ export const antigravityAdapter = {
         sessionId: path.basename(path.dirname(path.dirname(path.dirname(filePath)))),
         adapter: 'antigravity',
         isDevSession,
+        isSubagent: !hasUserInput,
+        isResumed: null,
         skillsRead: [...skillsRead],
         refReadSkills: [...refReadSkills],
         scriptSourceReadSkills: [...scriptSourceReadSkills],
@@ -293,6 +338,8 @@ export const antigravityAdapter = {
         probeCalls,
         mcpCalls,
         mcpSchemaReads,
+        checkpointCount,
+        llmTurns,
       },
       totalLines: rawLines.length,
       unparsedLines,

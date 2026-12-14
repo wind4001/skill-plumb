@@ -2,6 +2,30 @@
 
 All notable changes to `skill-plumb` will be documented in this file.
 
+## [0.4.0] - 2026-12-14
+
+### Added
+- **Hot/Cold Two-Tier Deferred Skill Routing (`src/discovery.mjs`, `src/catalog.mjs`, `src/scorer.mjs`, `src/doctor.mjs`, `bin/skill-plumb.mjs`)**:
+  - Auto-discovers host-neutral cold skill directories (`<cwd>/.agents/skills-cold` and `~/.agents/skills-cold`) alongside hot directories, plus repeatable `--cold-skills-dir <dir>` across `doctor`, `scaffold`, `gate`, `sync`, `brief`, `list`, `inspect`, `stats`, and `init-plugin`.
+  - Preserves strict hermetic isolation: explicit `--skills-dir` without `--cold-skills-dir` never probes host `~/.agents/skills-cold`.
+  - Enforces hot-tier precedence on name collisions (deduplicating identical `realpath` symlinks cleanly) and surfaces distinct physical hot/cold duplicates as non-blocking `duplicate_hot_cold_skill` warnings in `doctor` (`warnings[]`, without escalating clean repos to exit `2`).
+  - Extends `source_fingerprint` to cover cold directories and tier transitions; emits `tier` (`"hot" | "cold"`) and readable `skill_md` paths in catalog/`list`/`inspect`, `hot_skills` / `cold_skills` counts in `brief`, and `predicted_tier: "cold"`, `predicted_skill_md`, and `load_hint: "cold_skill_read_md"` when `inspect` matches a cold skill.
+- **Host-Agnostic Cold Domain Index (`brief --cold-index`, `init-plugin --include-cold-index`, `renderColdIndexMarkdown`)**:
+  - Generates a compact `<!-- SKILL_PLUMB_COLD_INDEX_START --> ... <!-- SKILL_PLUMB_COLD_INDEX_END -->` Markdown navigation block using round-robin representative triggers across cold skills per domain (with graceful empty-block output and quoted `--cold-skills-dir` preservation for custom cold directories).
+  - Adds explicit opt-in `--include-cold-index` to `init-plugin` while keeping default templates byte-identical.
+- **Read-Only Cross-Host Cache & Cold-Start Telemetry (`skill-plumb stats --cache`)**:
+  - Adds `--cache`, `--heavy-miss-tokens` (default `60000`), and `--top-misses` (default `10`) with strict subcommand and dependency validation (`--heavy-miss-tokens` / `--top-misses` require `--cache`; default `stats` output remains 100% backward compatible).
+  - Reuses existing single-pass Antigravity & Codex adapters with provider-accurate token math (Antigravity `total = input_tokens + cache_read_tokens`; Codex `uncached = input_tokens - cached_input_tokens` with `total_token_usage` + model/compaction-boundary deduplication), `CHECKPOINT` / `compaction` tracking, and Codex native `session_meta` subagent/fork/resumed detection (`source.subagent`, `forked_from_id`, `history_base`).
+  - Reports `by_adapter` (splitting cold main vs resumed/forked main vs subagent first-turn prompt tokens), 6-bucket `idle_decay_buckets`, 5-cause `top_heavy_misses` (`model_switch`, `checkpoint_compaction`, `idle_timeout`, `short_gap_eviction`, `partial_suffix_eviction` via `delta_prompt_tokens`), true `top_large_payloads`, and `cold_start_skills_footprint` (hot-only prompt footprint, `cold_saved_chars` / `cold_saved_est_tokens`, `demote_candidates`, `promote_candidates` at `sessions_read >= 3`, and `tier_coverage_note`).
+
+### Changed
+- **Colloquial CJK & Meta-Skill Routing Recall (`src/scorer.mjs`, `src/domains.mjs`)**: Removed `'skill'` from `ASCII_STOP` so meta-skill queries (e.g., skill auditing/creation/capture) reliably match `meta_collab`, expanded `CJK_STOP_GRAMS` to filter uninformative Chinese pronouns/demonstratives, and enriched `meta_collab` priors.
+- **Cold-Tier Telemetry Regex (`src/stats/adapters/antigravity.mjs`, `src/stats/adapters/codex.mjs`)**: Expanded skill path matching from `skills` to `skills(?:-cold)?` so reads and probe runs inside cold-tier directories are tracked seamlessly.
+
+### Fixed
+- **`discoverSkillDirs({ cwd })` Argument Bug (`src/stats.mjs`)**: Fixed `runStats` passing a raw `cwd` string instead of `{ cwd }` to `discoverSkillDirs`, restoring project-local `.agents/skills` discovery when called with a custom `cwd` (covered by an isolated `HOME` regression test).
+- **Shared Token Estimator (`src/gate.mjs`)**: Extracted and exported `estimateTextTokens` so `gate`, `doctor`, and `stats --cache` share a single CJK-aware token estimation formula.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added

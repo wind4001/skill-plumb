@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const SKILL_PATH_GLOBAL_RE = /(?:(?:\.agents|\.claude|\.codex|\.gemini\/config)\/skills)\/([a-zA-Z0-9_-]+)\/([^\s"'`;|&]+)/gi;
+const SKILL_PATH_GLOBAL_RE = /(?:(?:\.agents|\.claude|\.codex|\.gemini\/config)\/skills(?:-cold)?)\/([a-zA-Z0-9_-]+)\/([^\s"'`;|&]+)/gi;
 const MCP_ERROR_RE = /Encountered error in step execution|###\s*Error\b|Tool execution failed|MCP error\b|"isError"\s*:\s*true|^\s*Error:/im;
 const READ_CMD_RE = /^(?:cat|type|head|tail|less|more|sed|awk|grep|rg|findstr|get-content|gc|select-string|nl)\b/i;
 const NON_EXEC_CMD_RE = /^(?:cp|copy|copy-item|mv|move|move-item|rm|del|remove-item|ls|dir|get-childitem|git|chmod|attrib|icacls|stat|test-path)\b/i;
@@ -68,6 +68,18 @@ function collectCodexFilesRecursive(dir, cutoffMs, files, skipped, depth = 0) {
   }
 }
 
+function buildCodexTotalUsageSig(model, totalUsage) {
+  if (!totalUsage || typeof totalUsage !== 'object') return null;
+  const fields = [
+    totalUsage.input_tokens,
+    totalUsage.cached_input_tokens,
+    totalUsage.output_tokens,
+    totalUsage.total_tokens,
+  ];
+  if (!fields.some((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+  return `${model || ''}|${fields.map((v) => (Number.isFinite(Number(v)) ? Number(v) : '')).join('|')}`;
+}
+
 export const codexAdapter = {
   name: 'codex',
 
@@ -114,6 +126,14 @@ export const codexAdapter = {
     const pendingSrcReads = [];
     const pendingInspects = [];
     const pendingDevSignals = [];
+    const rawLlmTurns = [];
+    const rawCheckpointTs = [];
+    let currentModel = '';
+    let pendingCheckpoint = false;
+    let lastTotalUsageSig = null;
+    let hasSessionMeta = false;
+    let isSubagent = false;
+    let isResumed = false;
 
     for (const line of rawLines) {
       let obj;
@@ -133,8 +153,75 @@ export const codexAdapter = {
         }
       }
 
+      const topType = obj?.type || '';
       const payload = obj?.payload && typeof obj.payload === 'object' ? obj.payload : obj;
-      const pType = payload?.type || obj?.type || '';
+      const pType = payload?.type || topType || '';
+
+      if (topType === 'session_meta') {
+        hasSessionMeta = true;
+        const metaSource = payload?.source;
+        if (metaSource && typeof metaSource === 'object' && metaSource.subagent) {
+          isSubagent = true;
+        }
+        if (payload?.forked_from_id || payload?.history_base) {
+          isResumed = true;
+        }
+        continue;
+      }
+
+      if (topType === 'turn_context' || topType === 'token_usage_record') {
+        const nextModel = typeof payload?.model === 'string' ? payload.model.trim() : '';
+        if (nextModel) {
+          if (currentModel && nextModel !== currentModel) {
+            lastTotalUsageSig = null;
+          }
+          currentModel = nextModel;
+        }
+      }
+
+      if (topType === 'compacted' || pType === 'compaction') {
+        pendingCheckpoint = true;
+        lastTotalUsageSig = null;
+        rawCheckpointTs.push(currentTsMs);
+        continue;
+      }
+
+      if (pType === 'token_count') {
+        const info = payload?.info && typeof payload.info === 'object' ? payload.info : null;
+        const lastUsage = info?.last_token_usage && typeof info.last_token_usage === 'object'
+          ? info.last_token_usage
+          : null;
+        if (lastUsage) {
+          const totalSig = buildCodexTotalUsageSig(currentModel, info?.total_token_usage);
+          if (totalSig !== null && totalSig === lastTotalUsageSig) {
+            continue;
+          }
+          const rawIn = Number(lastUsage.input_tokens ?? 0);
+          const rawCached = Number(lastUsage.cached_input_tokens ?? 0);
+          const rawOut = Number(lastUsage.output_tokens ?? 0);
+          const totalPromptTokens = Number.isFinite(rawIn) ? Math.max(0, rawIn) : 0;
+          if (totalPromptTokens > 0) {
+            const cachedTokens = Math.min(
+              totalPromptTokens,
+              Number.isFinite(rawCached) ? Math.max(0, rawCached) : 0
+            );
+            const uncachedTokens = Math.max(0, totalPromptTokens - cachedTokens);
+            rawLlmTurns.push({
+              tsMs: currentTsMs,
+              ts: rawTs || (Number.isFinite(currentTsMs) ? new Date(currentTsMs).toISOString() : null),
+              model: currentModel,
+              uncachedTokens,
+              cachedTokens,
+              totalPromptTokens,
+              outputTokens: Number.isFinite(rawOut) ? Math.max(0, rawOut) : 0,
+              afterCheckpoint: pendingCheckpoint,
+            });
+            pendingCheckpoint = false;
+            lastTotalUsageSig = totalSig;
+          }
+        }
+        continue;
+      }
 
       if (pType === 'function_call_output' || pType === 'custom_tool_call_output') {
         const cid = payload?.call_id || obj?.call_id;
@@ -272,11 +359,20 @@ export const codexAdapter = {
       });
     }
 
+    let checkpointCount = 0;
+    for (const ts of rawCheckpointTs) if (inWindow(ts)) checkpointCount++;
+    const llmTurns = rawLlmTurns.map((t) => ({
+      ...t,
+      inWindow: inWindow(t.tsMs),
+    }));
+
     return {
       session: {
         sessionId: path.basename(filePath, '.jsonl'),
         adapter: 'codex',
         isDevSession: hasDevSignal,
+        isSubagent,
+        isResumed: hasSessionMeta ? isResumed : null,
         skillsRead: [...skillsRead],
         refReadSkills: [...refReadSkills],
         scriptSourceReadSkills: [...scriptSourceReadSkills],
@@ -284,6 +380,8 @@ export const codexAdapter = {
         probeCalls,
         mcpCalls,
         mcpSchemaReads: [],
+        checkpointCount,
+        llmTurns,
       },
       totalLines: rawLines.length,
       unparsedLines,

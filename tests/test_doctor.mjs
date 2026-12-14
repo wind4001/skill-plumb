@@ -252,7 +252,62 @@ try {
   const badSchemaDoc = runDoctor({ skillsDirs: [mcpAuditSkills], mcpCfgPath: mcpAuditCfg, mcpSchemaDir: path.join(tmp, 'no-such-cache') });
   assert.equal(badSchemaDoc.exitCode, 1);
 
-  console.log('test_doctor.mjs PASSED (8/8)');
+  // 9. Hot/cold duplicate skill emits non-blocking warning (exitCode stays 0 when no blocking findings);
+  //    blocking issues in cold skills still trigger exit 2; missing explicit --cold-skills-dir exits 1
+  const dupHotDir = path.join(tmp, 'dup-hot');
+  const dupColdDir = path.join(tmp, 'dup-cold');
+  fs.mkdirSync(path.join(dupHotDir, 'shared-clean'), { recursive: true });
+  fs.mkdirSync(path.join(dupColdDir, 'shared-clean'), { recursive: true });
+  fs.mkdirSync(path.join(dupColdDir, 'cold-clean'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dupHotDir, 'shared-clean', 'SKILL.md'),
+    '---\nname: shared-clean\nx-domain: repo\ndescription: "Hot copy. Use when checking git hooks. Not for DB."\n---\n# Hot\n'
+  );
+  fs.writeFileSync(
+    path.join(dupColdDir, 'shared-clean', 'SKILL.md'),
+    '---\nname: shared-clean\nx-domain: repo\ndescription: "Shadowed cold copy. Use when checking git hooks. Not for DB."\n---\n# Cold\n'
+  );
+  fs.writeFileSync(
+    path.join(dupColdDir, 'cold-clean', 'SKILL.md'),
+    '---\nname: cold-clean\nx-domain: db\ndescription: "Cold clean skill. Use when inspecting Postgres tables. Not for git."\n---\n# Cold Clean\n'
+  );
+  const dupDoc = runDoctor({
+    skillsDirs: [dupHotDir],
+    coldSkillsDirs: [dupColdDir],
+    noMcp: true,
+    overridesPath: emptyOvr,
+  });
+  assert.equal(dupDoc.exitCode, 0, 'duplicate_hot_cold_skill warning must be non-blocking');
+  assert.equal(dupDoc.result.summary.hot_skills_scanned, 1);
+  assert.equal(dupDoc.result.summary.cold_skills_scanned, 1);
+  assert.equal(dupDoc.result.summary.duplicate_hot_cold_count, 1);
+  assert.equal(dupDoc.result.warnings.length, 1);
+  assert.equal(dupDoc.result.warnings[0].kind, 'duplicate_hot_cold_skill');
+  assert.equal(dupDoc.result.warnings[0].skill, 'shared-clean');
+  const dupReport = formatDoctorReport(dupDoc.result);
+  assert.match(dupReport, /Warnings \(non-blocking\):/);
+  assert.match(dupReport, /duplicate_hot_cold_skill/);
+
+  // Blocking issue in cold dir (broken link) still fails doctor with exit 2
+  const brokenColdDir = path.join(tmp, 'broken-cold');
+  fs.mkdirSync(path.join(brokenColdDir, 'bad-cold'), { recursive: true });
+  fs.writeFileSync(
+    path.join(brokenColdDir, 'bad-cold', 'SKILL.md'),
+    '---\nname: bad-cold\nx-domain: deploy\ndescription: "Bad cold skill. Use when testing links. Not for db."\n---\nSee [broken](references/nope.md)\n'
+  );
+  const brokenColdDoc = runDoctor({
+    skillsDirs: [dupHotDir],
+    coldSkillsDirs: [brokenColdDir],
+    noMcp: true,
+    overridesPath: emptyOvr,
+  });
+  assert.equal(brokenColdDoc.exitCode, 2);
+  assert.ok(brokenColdDoc.result.findings.some((f) => f.kind === 'broken_link' && f.skill === 'bad-cold'));
+
+  const missingColdDoc = runDoctor({ skillsDirs: [dupHotDir], coldSkillsDirs: [path.join(tmp, 'no-such-cold')], noMcp: true });
+  assert.equal(missingColdDoc.exitCode, 1);
+
+  console.log('test_doctor.mjs PASSED (9/9)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

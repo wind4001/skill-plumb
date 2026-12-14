@@ -4,7 +4,9 @@
 export { DEFAULT_DOMAINS, loadDomainsConfig, inferDomain, parseFrontmatterDomain } from './domains.mjs';
 export {
   discoverSkillDirs,
+  discoverColdSkillDirs,
   collectSkillEntries,
+  collectTieredSkillEntries,
   discoverMcpConfig,
   discoverMcpSchemaDir,
   discoverOverridesPath,
@@ -23,6 +25,7 @@ export {
   buildCrowdedMissingNotFor,
   syncLiveCatalog,
   loadOrSyncCatalog,
+  renderColdIndexMarkdown,
   runBrief,
   runList,
   runInspect,

@@ -53,6 +53,53 @@ export function discoverSkillDirs({ skillsDirs = null, cwd = process.cwd() } = {
   return existing;
 }
 
+export function discoverColdSkillDirs({
+  coldSkillsDirs = null,
+  hasExplicitHot = false,
+  cwd = process.cwd(),
+} = {}) {
+  if (Array.isArray(coldSkillsDirs) && coldSkillsDirs.length > 0) {
+    const seen = new Set();
+    const out = [];
+    for (const dir of coldSkillsDirs) {
+      if (!dir) continue;
+      const abs = path.resolve(cwd, dir);
+      let key = abs;
+      try {
+        if (fs.existsSync(abs)) key = realpathNative(abs);
+      } catch { /* ignore */ }
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(abs);
+      }
+    }
+    return out;
+  }
+
+  // Hermetic isolation: explicit --skills-dir without --cold-skills-dir must never probe host ~/.agents/skills-cold
+  if (hasExplicitHot) return [];
+
+  const home = os.homedir();
+  const candidates = [
+    path.join(cwd, '.agents', 'skills-cold'),
+    path.join(home, '.agents', 'skills-cold'),
+  ];
+
+  const seen = new Set();
+  const existing = [];
+  for (const dir of candidates) {
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      const real = realpathNative(dir);
+      if (!seen.has(real)) {
+        seen.add(real);
+        existing.push(dir);
+      }
+    } catch { /* ignore */ }
+  }
+  return existing;
+}
+
 export function collectSkillEntries(skillDirs) {
   const seenFiles = new Set();
   const seenNames = new Set();
@@ -89,6 +136,79 @@ export function collectSkillEntries(skillDirs) {
     }
   }
   return entries;
+}
+
+/**
+ * Collect skill entries across hot and cold directories with hot-tier precedence.
+ * Same-name skills pointing to distinct physical SKILL.md files are shadowed by hot
+ * and recorded in `duplicates` (non-blocking warning for `doctor`, excluded from cold savings).
+ */
+export function collectTieredSkillEntries({ hotDirs = [], coldDirs = [] } = {}) {
+  const seenFiles = new Set();
+  const hotByName = new Map();
+  const seenNames = new Set();
+  const entries = [];
+  const hotEntries = [];
+  const coldEntries = [];
+  const duplicates = [];
+
+  const scanTier = (dirs, tier) => {
+    for (const root of dirs) {
+      if (!root || !fs.existsSync(root)) continue;
+      let names;
+      try {
+        names = fs.readdirSync(root).sort();
+      } catch {
+        continue;
+      }
+
+      for (const name of names) {
+        if (name.startsWith('.')) continue;
+        const dir = path.join(root, name);
+        const mdPath = path.join(dir, 'SKILL.md');
+        try {
+          if (!fs.existsSync(mdPath) || !fs.statSync(mdPath).isFile()) continue;
+          const realMd = realpathNative(mdPath);
+          const realDir = realpathNative(dir);
+          if (seenFiles.has(realMd)) continue;
+          if (seenNames.has(name)) {
+            if (tier === 'cold' && hotByName.has(name)) {
+              const hot = hotByName.get(name);
+              duplicates.push({
+                name,
+                hot_dir: hot.realDir.replace(/\\/g, '/'),
+                hot_md: hot.mdPath.replace(/\\/g, '/'),
+                cold_dir: realDir.replace(/\\/g, '/'),
+                cold_md: realMd.replace(/\\/g, '/'),
+              });
+            }
+            continue;
+          }
+          seenFiles.add(realMd);
+          seenNames.add(name);
+          const rec = {
+            name,
+            dir,
+            realDir,
+            mdPath: realMd,
+            sourceRoot: root,
+            tier,
+          };
+          entries.push(rec);
+          if (tier === 'hot') {
+            hotByName.set(name, rec);
+            hotEntries.push(rec);
+          } else {
+            coldEntries.push(rec);
+          }
+        } catch { /* ignore unreadable/broken symlink */ }
+      }
+    }
+  };
+
+  scanTier(hotDirs, 'hot');
+  scanTier(coldDirs, 'cold');
+  return { entries, hotEntries, coldEntries, duplicates };
 }
 
 export function discoverMcpConfig({ mcpCfgPath = undefined, noMcp = false, cwd = process.cwd() } = {}) {

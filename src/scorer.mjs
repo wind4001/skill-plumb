@@ -5,7 +5,7 @@ import { DEFAULT_DOMAINS } from './domains.mjs';
 
 const ASCII_STOP = new Set([
   'the', 'and', 'for', 'with', 'from', 'into', 'this', 'that', 'when', 'use', 'not',
-  'how', 'can', 'help', 'check', 'file', 'files', 'repo', 'project', 'tool', 'skill',
+  'how', 'can', 'help', 'check', 'file', 'files', 'repo', 'project', 'tool',
   'code', 'run', 'using', 'used', 'via', 'mode', 'all', 'any', 'are', 'you', 'your',
 ]);
 
@@ -13,6 +13,8 @@ const CJK_STOP_GRAMS = new Set([
   '一下', '这个', '那个', '怎么', '如何', '需要', '进行', '使用', '可以', '什么',
   '一个', '不是', '是不是', '有没有', '里面', '检查', '分析', '一下这', '帮我',
   '请问', '直接', '只是', '目前', '已经', '不要', '或者', '以及',
+  '我的', '你的', '他的', '她的', '我们', '你们', '这本', '这篇', '这章', '这组',
+  '刚才', '最近', '写的', '改一', '审一', '拆一', '看一',
 ]);
 
 export function tokenize(text) {
@@ -145,7 +147,7 @@ export function scoreFlat(catalog, query, opts = {}) {
     const idHit = overlapScore(qTok, idTok);
     const bodyHit = overlapScore(qTok, bodyTok);
     const total = Number((idHit.score * 1.3 + bodyHit.score).toFixed(3));
-    return {
+    const row = {
       id: item.id,
       domain: item.domain,
       kind: item.kind,
@@ -156,6 +158,11 @@ export function scoreFlat(catalog, query, opts = {}) {
       use_when: item.use_when,
       not_for: item.not_for || [],
     };
+    if (item.kind === 'skill') {
+      row.tier = item.tier || 'hot';
+      row.skill_md = item.skill_md || null;
+    }
+    return row;
   });
   scored.sort((a, b) => b.score - a.score);
   const top = scored[0];
@@ -256,7 +263,7 @@ export function scoreTwoStage(catalog, query, opts = {}) {
     const neg = !opts.disableNotFor && notHit.score >= 1.5 ? notHit.score * 1.9 : 0;
     const total = Number((pos - neg).toFixed(3));
 
-    return {
+    const row = {
       id: item.id,
       domain: item.domain,
       kind: item.kind,
@@ -269,6 +276,11 @@ export function scoreTwoStage(catalog, query, opts = {}) {
       not_for: item.not_for || [],
       entry: item.entry,
     };
+    if (item.kind === 'skill') {
+      row.tier = item.tier || 'hot';
+      row.skill_md = item.skill_md || null;
+    }
+    return row;
   });
 
   scored.sort((a, b) => b.score - a.score);

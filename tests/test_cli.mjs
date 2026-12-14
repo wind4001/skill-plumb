@@ -164,7 +164,138 @@ try {
   assert.equal(badGateFlag.status, 1);
   assert.match(JSON.parse(badGateFlag.stderr).error, /Unsupported flag\(s\) for "gate"/);
 
-  console.log('test_cli.mjs PASSED (8/8)');
+  // 9. Stats-only cache flags must be rejected by non-stats subcommands
+  const badDoctorCacheFlag = runCli(['doctor', '--cache', '--skills-dir', skillsDir, '--no-mcp']);
+  assert.equal(badDoctorCacheFlag.status, 1);
+  assert.match(JSON.parse(badDoctorCacheFlag.stderr).error, /Unsupported flag\(s\) for "doctor"/);
+
+  const badBriefTopMisses = runCli(['brief', '--top-misses', '5', ...common]);
+  assert.equal(badBriefTopMisses.status, 1);
+  assert.match(JSON.parse(badBriefTopMisses.stderr).error, /Unsupported flag\(s\) for "brief"/);
+
+  // 10. Cold-index CLI roundtrip, custom --cold-skills-dir discoverability, init-plugin --include-cold-index, & flag guards
+  const cliColdDir = path.join(tmp, 'cli-cold-skills');
+  fs.mkdirSync(path.join(cliColdDir, 'cold-pdf-tool'), { recursive: true });
+  fs.writeFileSync(
+    path.join(cliColdDir, 'cold-pdf-tool', 'SKILL.md'),
+    '---\nname: cold-pdf-tool\nx-domain: docs_io\ndescription: "Convert complex PDF reports to Markdown. Use when converting PDF invoices to Markdown. Not for git."\n---\n# Cold PDF\n'
+  );
+  const coldCatalog = path.join(tmp, 'cold-cli-catalog.json');
+  const coldIdxMdOut = path.join(tmp, 'cold-index.md');
+  const coldIdxCli = runCli([
+    'brief', '--cold-index',
+    '--skills-dir', skillsDir,
+    '--cold-skills-dir', cliColdDir,
+    '--no-mcp',
+    '--catalog', coldCatalog,
+    '--out', coldIdxMdOut,
+  ]);
+  assert.equal(coldIdxCli.status, 0, coldIdxCli.stderr);
+  assert.match(coldIdxCli.stdout, /<!-- SKILL_PLUMB_COLD_INDEX_START -->/);
+  assert.match(coldIdxCli.stdout, /cold-pdf-tool/);
+  assert.equal(fs.readFileSync(coldIdxMdOut, 'utf8'), coldIdxCli.stdout);
+
+  // Roundtrip: custom --cold-skills-dir included in generated command actually routes to cold skill and returns readable SKILL.md
+  const coldIdxJson = runCli([
+    'brief', '--cold-index', '--json',
+    '--skills-dir', skillsDir,
+    '--cold-skills-dir', cliColdDir,
+    '--no-mcp',
+    '--catalog', coldCatalog,
+  ]);
+  assert.equal(coldIdxJson.status, 0, coldIdxJson.stderr);
+  const coldIdxObj = JSON.parse(coldIdxJson.stdout);
+  assert.equal(coldIdxObj.cold_skills_count, 1);
+  assert.match(coldIdxObj.inspect_command, /--cold-skills-dir/);
+  const coldInspectCli = runCli([
+    'inspect', 'convert PDF invoices to Markdown',
+    '--skills-dir', skillsDir,
+    '--cold-skills-dir', cliColdDir,
+    '--no-mcp',
+    '--catalog', coldCatalog,
+  ]);
+  assert.equal(coldInspectCli.status, 0, coldInspectCli.stderr);
+  const coldInspectObj = JSON.parse(coldInspectCli.stdout);
+  assert.equal(coldInspectObj.predicted, 'docs_io/cold-pdf-tool');
+  assert.equal(coldInspectObj.predicted_tier, 'cold');
+  assert.equal(coldInspectObj.load_hint, 'cold_skill_read_md');
+  assert.ok(fs.existsSync(coldInspectObj.predicted_skill_md));
+
+  // init-plugin --include-cold-index embeds cold index block; default init-plugin stays unchanged
+  const coldPluginDir = path.join(tmp, 'cold-plugin');
+  const initColdRes = runCli([
+    'init-plugin',
+    '--out', coldPluginDir,
+    '--include-cold-index',
+    '--skills-dir', skillsDir,
+    '--cold-skills-dir', cliColdDir,
+  ]);
+  assert.equal(initColdRes.status, 0, initColdRes.stderr);
+  assert.equal(JSON.parse(initColdRes.stdout).cold_index_embedded, true);
+  const coldAgentsContent = fs.readFileSync(path.join(coldPluginDir, 'rules', 'AGENTS.md'), 'utf8');
+  assert.match(coldAgentsContent, /<!-- SKILL_PLUMB_COLD_INDEX_START -->/);
+  assert.match(coldAgentsContent, /cold-pdf-tool/);
+  assert.equal(agentsContent.includes('SKILL_PLUMB_COLD_INDEX_START'), false, 'default init-plugin must stay unchanged');
+
+  // init-plugin --cold-skills-dir WITHOUT --include-cold-index must NOT silently embed cold index
+  const noEmbedPluginDir = path.join(tmp, 'no-embed-cold-plugin');
+  const initColdNoOptIn = runCli([
+    'init-plugin',
+    '--out', noEmbedPluginDir,
+    '--skills-dir', skillsDir,
+    '--cold-skills-dir', cliColdDir,
+  ]);
+  assert.equal(initColdNoOptIn.status, 0, initColdNoOptIn.stderr);
+  assert.equal(JSON.parse(initColdNoOptIn.stdout).cold_index_embedded, false);
+  const noEmbedAgents = fs.readFileSync(path.join(noEmbedPluginDir, 'rules', 'AGENTS.md'), 'utf8');
+  assert.equal(noEmbedAgents.includes('SKILL_PLUMB_COLD_INDEX_START'), false, '--cold-skills-dir alone must not embed cold index');
+
+  // init-plugin --cold-skills-dir <missing> must exit 1
+  assert.equal(runCli(['init-plugin', '--dry-run', '--cold-skills-dir', path.join(tmp, 'no-such-cold')]).status, 1);
+
+  // gate & scaffold forward --cold-skills-dir to catalog (valid cold dir affects neighbors/routing; missing cold dir exits 1)
+  const gateWithCold = runCli([
+    'gate',
+    path.join(skillsDir, 'lockfile-cve-check'),
+    '--skills-dir', skillsDir,
+    '--cold-skills-dir', cliColdDir,
+    '--no-mcp',
+    '--no-sync',
+    '--skip-verify',
+  ]);
+  assert.equal(gateWithCold.status, 0, gateWithCold.stdout + gateWithCold.stderr);
+
+  const gateMissingCold = runCli([
+    'gate',
+    path.join(skillsDir, 'lockfile-cve-check'),
+    '--skills-dir', skillsDir,
+    '--cold-skills-dir', path.join(tmp, 'no-such-cold'),
+    '--no-mcp',
+    '--no-sync',
+    '--skip-verify',
+  ]);
+  assert.equal(gateMissingCold.status, 1, 'gate must surface missing --cold-skills-dir as exit 1');
+
+  const scafWithCold = runCli([
+    'scaffold',
+    '--name', 'pdf-table-extract',
+    '--domain', 'docs_io',
+    '--summary', 'Extract tables from PDF invoices into Markdown.',
+    '--skills-dir', skillsDir,
+    '--cold-skills-dir', cliColdDir,
+    '--no-mcp',
+    '--dry-run',
+  ]);
+  assert.equal(scafWithCold.status, 0, scafWithCold.stderr);
+  const scafColdObj = JSON.parse(scafWithCold.stdout);
+  assert.equal(scafColdObj.domain_neighbors_count, 1, 'scaffold must see cold-tier domain neighbor');
+  assert.ok(scafColdObj.nearest_neighbors.some((n) => n.id === 'docs_io/cold-pdf-tool'));
+
+  // Subcommand-only flag guards
+  assert.equal(runCli(['doctor', '--cold-index', '--skills-dir', skillsDir, '--no-mcp']).status, 1);
+  assert.equal(runCli(['brief', '--include-cold-index', ...common]).status, 1);
+
+  console.log('test_cli.mjs PASSED (10/10)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

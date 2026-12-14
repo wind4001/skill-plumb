@@ -48,7 +48,8 @@ Commands:
   init-plugin             Generate a portable routing-rule plugin or AGENTS.md snippet
 
 Global / Common Options:
-  --skills-dir <dir>      Skill directory to scan (repeatable; disables default host probing)
+  --skills-dir <dir>      Hot skill directory to scan (repeatable; disables default host probing)
+  --cold-skills-dir <dir> Cold skill directory to scan (repeatable; defaults to ~/.agents/skills-cold when auto-probing)
   --mcp-cfg <file>        Explicit MCP config JSON path
   --no-mcp                Disable MCP config scanning
   --overrides <file>      Explicit router_overrides.json path
@@ -61,33 +62,47 @@ Global / Common Options:
 
 function printSubHelp(cmd) {
   const helps = {
-    doctor: `Usage: skill-plumb doctor [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--mcp-schema-dir <dir>] [--max-mcp-tools 15] [--max-mcp-bytes 12000] [--overrides <file>] [--domains <file>] [--max-lines 150] [--max-bytes 9000] [--json] [--out <file>]`,
-    scaffold: `Usage: skill-plumb scaffold --name <slug> --domain <domain> --summary "<desc>" [--mode full|lite|ops] [--out-dir <dir>] [--out <file>] [--skills-dir <dir>]... [--use-when "<trigger>"] [--not-for "<exclusions>"] [--dry-run] [--force]`,
-    gate: `Usage: skill-plumb gate <skill_dir> [--mode auto|full|lite] [--max-lines 150] [--max-bytes 9000] [--skills-dir <dir>]... [--overrides <file>] [--domains <file>] [--catalog <file>] [--check-mirror <dir>] [--no-mcp] [--skip-routing] [--skip-verify] [--no-sync] [--out <file>]`,
-    sync: `Usage: skill-plumb sync [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
-    brief: `Usage: skill-plumb brief [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
-    list: `Usage: skill-plumb list <domain> [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
-    inspect: `Usage: skill-plumb inspect "<query>" [--domain <d>] [--limit 5] [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
-    stats: `Usage: skill-plumb stats [--days 14] [--adapter auto|antigravity|codex] [--logs-dir <dir>]... [--skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--include-dev] [--json] [--out <file>]`,
-    'init-plugin': `Usage: skill-plumb init-plugin [--out-dir <dir_or_file>] [--out <file>] [--format plugin|agents-md] [--force] [--dry-run]`,
+    doctor: `Usage: skill-plumb doctor [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--mcp-schema-dir <dir>] [--max-mcp-tools 15] [--max-mcp-bytes 12000] [--overrides <file>] [--domains <file>] [--max-lines 150] [--max-bytes 9000] [--json] [--out <file>]`,
+    scaffold: `Usage: skill-plumb scaffold --name <slug> --domain <domain> --summary "<desc>" [--mode full|lite|ops] [--out-dir <dir>] [--out <file>] [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--use-when "<trigger>"] [--not-for "<exclusions>"] [--dry-run] [--force]`,
+    gate: `Usage: skill-plumb gate <skill_dir> [--mode auto|full|lite] [--max-lines 150] [--max-bytes 9000] [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--overrides <file>] [--domains <file>] [--catalog <file>] [--check-mirror <dir>] [--no-mcp] [--skip-routing] [--skip-verify] [--no-sync] [--out <file>]`,
+    sync: `Usage: skill-plumb sync [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
+    brief: `Usage: skill-plumb brief [--cold-index] [--json] [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
+    list: `Usage: skill-plumb list <domain> [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
+    inspect: `Usage: skill-plumb inspect "<query>" [--domain <d>] [--limit 5] [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--overrides <file>] [--domains <file>] [--catalog <file>] [--out <file>]`,
+    stats: `Usage: skill-plumb stats [--days 14] [--adapter auto|antigravity|codex] [--logs-dir <dir>]... [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--mcp-cfg <file> | --no-mcp] [--include-dev] [--cache] [--heavy-miss-tokens 60000] [--top-misses 10] [--json] [--out <file>]`,
+    'init-plugin': `Usage: skill-plumb init-plugin [--out-dir <dir_or_file>] [--out <file>] [--format plugin|agents-md] [--include-cold-index] [--skills-dir <dir>]... [--cold-skills-dir <dir>]... [--overrides <file>] [--domains <file>] [--force] [--dry-run]`,
   };
   console.log(helps[cmd] || helps.doctor);
 }
 
 const VALUE_FLAGS = new Set([
-  '--skills-dir', '--mcp-cfg', '--mcp-schema-dir', '--overrides', '--domains', '--catalog', '--out', '--out-dir',
+  '--skills-dir', '--cold-skills-dir', '--mcp-cfg', '--mcp-schema-dir', '--overrides', '--domains', '--catalog', '--out', '--out-dir',
   '--name', '--domain', '--summary', '--use-when', '--not-for', '--mode',
   '--max-lines', '--max-bytes', '--max-mcp-tools', '--max-mcp-bytes', '--limit', '--format', '--check-mirror',
-  '--days', '--adapter', '--logs-dir',
+  '--days', '--adapter', '--logs-dir', '--heavy-miss-tokens', '--top-misses',
 ]);
 
 const DOCTOR_ONLY_FLAGS = new Set([
   '--mcp-schema-dir', '--max-mcp-tools', '--max-mcp-bytes',
 ]);
 
+const STATS_ONLY_FLAGS = new Set([
+  '--cache', '--heavy-miss-tokens', '--top-misses',
+]);
+
+const BRIEF_ONLY_FLAGS = new Set([
+  '--cold-index',
+]);
+
+const INIT_PLUGIN_ONLY_FLAGS = new Set([
+  '--include-cold-index',
+]);
+
 function assignValueFlag(opts, flag, val) {
   if (DOCTOR_ONLY_FLAGS.has(flag)) opts.doctorOnlyFlags.push(flag);
+  if (STATS_ONLY_FLAGS.has(flag)) opts.statsOnlyFlags.push(flag);
   if (flag === '--skills-dir') opts.skillsDirs.push(val);
+  else if (flag === '--cold-skills-dir') opts.coldSkillsDirs.push(val);
   else if (flag === '--mcp-cfg') opts.mcpCfgPath = val;
   else if (flag === '--mcp-schema-dir') opts.mcpSchemaDir = val;
   else if (flag === '--overrides') opts.overridesPath = val;
@@ -111,13 +126,19 @@ function assignValueFlag(opts, flag, val) {
   else if (flag === '--days') opts.days = Number(val);
   else if (flag === '--adapter') opts.adapter = val;
   else if (flag === '--logs-dir') opts.logsDirs.push(val);
+  else if (flag === '--heavy-miss-tokens') opts.heavyMissTokens = Number(val);
+  else if (flag === '--top-misses') opts.topMisses = Number(val);
 }
 
 function parseSubArgs(argv) {
   const opts = {
     skillsDirs: [],
+    coldSkillsDirs: [],
     logsDirs: [],
     doctorOnlyFlags: [],
+    statsOnlyFlags: [],
+    briefOnlyFlags: [],
+    initPluginOnlyFlags: [],
     pos: [],
     help: false,
     json: false,
@@ -128,6 +149,9 @@ function parseSubArgs(argv) {
     skipVerify: false,
     noSync: false,
     includeDev: false,
+    cache: false,
+    coldIndex: false,
+    includeColdIndex: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -149,6 +173,15 @@ function parseSubArgs(argv) {
       opts.noSync = true;
     } else if (a === '--include-dev') {
       opts.includeDev = true;
+    } else if (a === '--cache') {
+      opts.cache = true;
+      opts.statsOnlyFlags.push(a);
+    } else if (a === '--cold-index') {
+      opts.coldIndex = true;
+      opts.briefOnlyFlags.push(a);
+    } else if (a === '--include-cold-index') {
+      opts.includeColdIndex = true;
+      opts.initPluginOnlyFlags.push(a);
     } else if (VALUE_FLAGS.has(a)) {
       if (i + 1 >= argv.length || !argv[i + 1].trim() || argv[i + 1].startsWith('-')) {
         return { ok: false, error: `Missing value for ${a}` };
@@ -236,6 +269,24 @@ if (cmd !== 'doctor' && opts.doctorOnlyFlags.length > 0) {
     error: `Unsupported flag(s) for "${cmd}": ${opts.doctorOnlyFlags.join(', ')} (supported only by "doctor")`,
   });
 }
+if (cmd !== 'stats' && opts.statsOnlyFlags.length > 0) {
+  emitJsonAndExit(1, {
+    exit_code: 1,
+    error: `Unsupported flag(s) for "${cmd}": ${opts.statsOnlyFlags.join(', ')} (supported only by "stats")`,
+  });
+}
+if (cmd !== 'brief' && opts.briefOnlyFlags.length > 0) {
+  emitJsonAndExit(1, {
+    exit_code: 1,
+    error: `Unsupported flag(s) for "${cmd}": ${opts.briefOnlyFlags.join(', ')} (supported only by "brief")`,
+  });
+}
+if (cmd !== 'init-plugin' && opts.initPluginOnlyFlags.length > 0) {
+  emitJsonAndExit(1, {
+    exit_code: 1,
+    error: `Unsupported flag(s) for "${cmd}": ${opts.initPluginOnlyFlags.join(', ')} (supported only by "init-plugin")`,
+  });
+}
 
 if (cmd === 'doctor') {
   if (opts.pos.length > 0) {
@@ -303,6 +354,18 @@ if (cmd === 'doctor') {
   }
   try {
     const out = runBrief({ ...opts, outFile: opts.catalogPath });
+    if (opts.coldIndex && !opts.json) {
+      const md = out.result.markdown + '\n';
+      if (opts.out) {
+        try {
+          writeOutFile(opts.out, md);
+        } catch (err) {
+          emitJsonAndExit(1, { exit_code: 1, error: `Failed to write --out "${opts.out}": ${err.message}` });
+        }
+      }
+      process.stdout.write(md);
+      process.exit(out.exitCode);
+    }
     emitJsonAndExit(out.exitCode, out.result, opts.out);
   } catch (err) {
     emitJsonAndExit(1, { exit_code: 1, error: err.message });
@@ -333,8 +396,11 @@ if (cmd === 'doctor') {
   if (opts.pos.length > 0) {
     emitJsonAndExit(1, { exit_code: 1, exit_meaning: 'error', scan_completed: false, error: `Unexpected positional arguments: ${opts.pos.join(' ')}` });
   }
-  if (!isPositiveIntOption(opts.days)) {
-    emitJsonAndExit(1, { exit_code: 1, exit_meaning: 'error', scan_completed: false, error: '--days must be a positive integer' });
+  if (!opts.cache && (opts.heavyMissTokens !== undefined || opts.topMisses !== undefined)) {
+    emitJsonAndExit(1, { exit_code: 1, exit_meaning: 'error', scan_completed: false, error: '--heavy-miss-tokens and --top-misses require --cache' });
+  }
+  if (!isPositiveIntOption(opts.days) || !isPositiveIntOption(opts.heavyMissTokens) || !isPositiveIntOption(opts.topMisses)) {
+    emitJsonAndExit(1, { exit_code: 1, exit_meaning: 'error', scan_completed: false, error: '--days, --heavy-miss-tokens, and --top-misses must be positive integers' });
   }
   const out = runStats(opts);
   if (out.exitCode === 1) {
