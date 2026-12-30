@@ -307,7 +307,249 @@ try {
   const missingColdDoc = runDoctor({ skillsDirs: [dupHotDir], coldSkillsDirs: [path.join(tmp, 'no-such-cold')], noMcp: true });
   assert.equal(missingColdDoc.exitCode, 1);
 
-  console.log('test_doctor.mjs PASSED (9/9)');
+  // 10. Host Context Budget: dual-host no-mixing, enabled vs disabled plugins, static eager vs lazy MCP,
+  //     cache ownership conflict/residual/orphan, per-source isolation, and --no-host-budget / --no-mcp symmetry
+  const hbSkills = path.join(tmp, 'hb-skills');
+  const hbPlugins = path.join(tmp, 'hb-plugins');
+  const hbBuiltin = path.join(tmp, 'hb-builtin');
+  const hbSchema = path.join(tmp, 'hb-schema');
+  const hbCfg = path.join(tmp, 'hb-plugins-config.json');
+  const hbMcpCfg = path.join(tmp, 'hb-mcp-config.json');
+  const hbCodexRules = path.join(tmp, 'codex-agents.md');
+  const hbAgyRules = path.join(tmp, 'agy-gemini.md');
+
+  fs.mkdirSync(path.join(hbSkills, 'personal-hot'), { recursive: true });
+  fs.writeFileSync(
+    path.join(hbSkills, 'personal-hot', 'SKILL.md'),
+    '---\nname: personal-hot\nx-domain: repo\ndescription: "Personal hot skill. Use when auditing repos. Not for db."\n---\n# Hot\n'
+  );
+
+  // Builtin skill (antigravity only)
+  fs.mkdirSync(path.join(hbBuiltin, 'builtin-helper'), { recursive: true });
+  fs.writeFileSync(
+    path.join(hbBuiltin, 'builtin-helper', 'SKILL.md'),
+    '---\nname: builtin-helper\ndescription: "Built-in host skill for workflows."\n---\n'
+  );
+
+  // Heavy enabled plugin (skills + large always-on rules + static eager & lazy MCP tools)
+  fs.mkdirSync(path.join(hbPlugins, 'heavy-plug', 'skills', 'heavy-sk'), { recursive: true });
+  fs.mkdirSync(path.join(hbPlugins, 'heavy-plug', 'rules'), { recursive: true });
+  fs.writeFileSync(path.join(hbPlugins, 'heavy-plug', 'plugin.json'), JSON.stringify({ name: 'heavy-plug', displayName: 'Heavy Plug' }));
+  fs.writeFileSync(
+    path.join(hbPlugins, 'heavy-plug', 'skills', 'heavy-sk', 'SKILL.md'),
+    '---\nname: heavy-sk\ndescription: "Heavy plugin skill description."\n---\n'
+  );
+  // ~3000 est tokens of rules (> DEFAULT_HEAVY_PLUGIN_TOKENS 2500 -> non-blocking warning)
+  fs.writeFileSync(path.join(hbPlugins, 'heavy-plug', 'rules', 'AGENTS.md'), 'rule word '.repeat(1200));
+  fs.writeFileSync(
+    path.join(hbPlugins, 'heavy-plug', 'mcp_config.json'),
+    JSON.stringify({
+      mcpServers: {
+        srv: {
+          tools: {
+            eager_one: { eager: true },
+          },
+        },
+      },
+    })
+  );
+
+  // Disabled plugin (skills + residual cache dir -> saved tokens, NOT Turn-1 budget)
+  fs.mkdirSync(path.join(hbPlugins, 'off-plug', 'skills', 'off-sk'), { recursive: true });
+  fs.writeFileSync(
+    path.join(hbPlugins, 'off-plug', 'skills', 'off-sk', 'SKILL.md'),
+    '---\nname: off-sk\ndescription: "Disabled plugin skill description."\n---\n'
+  );
+  fs.writeFileSync(
+    path.join(hbPlugins, 'off-plug', 'mcp_config.json'),
+    JSON.stringify({ mcpServers: { offsrv: {} } })
+  );
+
+  // Two enabled plugins conflicting on bare server key `sharedbare`
+  fs.mkdirSync(path.join(hbPlugins, 'conflict-a'), { recursive: true });
+  fs.mkdirSync(path.join(hbPlugins, 'conflict-b'), { recursive: true });
+  fs.writeFileSync(path.join(hbPlugins, 'conflict-a', 'mcp_config.json'), JSON.stringify({ mcpServers: { sharedbare: {} } }));
+  fs.writeFileSync(path.join(hbPlugins, 'conflict-b', 'mcp_config.json'), JSON.stringify({ mcpServers: { sharedbare: {} } }));
+
+  fs.writeFileSync(hbCfg, JSON.stringify({ plugins: { 'off-plug': { enabled: false } } }));
+  fs.writeFileSync(hbMcpCfg, JSON.stringify({ mcpServers: { solo_mcp: {} } }));
+  fs.writeFileSync(hbCodexRules, 'Codex rule line.\n'.repeat(40));
+  fs.writeFileSync(hbAgyRules, 'Antigravity rule line.\n'.repeat(20));
+
+  // Schema cache: heavy-plug_srv (1 eager 1200B + 1 lazy 400B), off-plug_offsrv (residual), sharedbare (conflict), solo_mcp (standalone), ghost_orphan (orphan)
+  fs.mkdirSync(path.join(hbSchema, 'heavy-plug_srv'), { recursive: true });
+  fs.writeFileSync(path.join(hbSchema, 'heavy-plug_srv', 'eager_one.json'), 'e'.repeat(1200));
+  fs.writeFileSync(path.join(hbSchema, 'heavy-plug_srv', 'lazy_two.json'), 'l'.repeat(400));
+  fs.mkdirSync(path.join(hbSchema, 'off-plug_offsrv'), { recursive: true });
+  fs.writeFileSync(path.join(hbSchema, 'off-plug_offsrv', 'dead_tool.json'), 'd'.repeat(800));
+  fs.mkdirSync(path.join(hbSchema, 'sharedbare'), { recursive: true });
+  fs.writeFileSync(path.join(hbSchema, 'sharedbare', 'ambig.json'), 'a'.repeat(400));
+  fs.mkdirSync(path.join(hbSchema, 'solo_mcp'), { recursive: true });
+  fs.writeFileSync(path.join(hbSchema, 'solo_mcp', 'solo_tool.json'), 's'.repeat(400));
+  fs.mkdirSync(path.join(hbSchema, 'ghost_orphan'), { recursive: true });
+  fs.writeFileSync(path.join(hbSchema, 'ghost_orphan', 'orphan_tool.json'), 'o'.repeat(400));
+
+  const hbOvr = path.join(tmp, 'hb-ovr.json');
+  fs.writeFileSync(hbOvr, JSON.stringify({
+    overrides: {
+      'mcp:solo_mcp': { domain: 'general', not_for: ['Unrelated tasks'] },
+    },
+  }));
+
+  const hbDoc = runDoctor({
+    skillsDirs: [hbSkills],
+    mcpCfgPath: hbMcpCfg,
+    mcpSchemaDir: hbSchema,
+    pluginsDir: hbPlugins,
+    pluginsConfigPath: hbCfg,
+    builtinSkillsDir: hbBuiltin,
+    rulesFiles: [
+      { host: 'codex', label: 'codex-agents.md', path: hbCodexRules },
+      { host: 'antigravity', label: 'agy-gemini.md', path: hbAgyRules },
+    ],
+    overridesPath: hbOvr,
+  });
+  assert.equal(hbDoc.exitCode, 0, 'heavy_enabled_plugin warning must be non-blocking');
+  const hcb = hbDoc.result.host_context_budget;
+  assert.ok(hcb);
+  assert.equal(hcb.status, 'complete');
+  assert.equal(hcb.schema_cache_status, 'available');
+  assert.ok(hbDoc.result.warnings.some((w) => w.kind === 'heavy_enabled_plugin' && w.plugin === 'heavy-plug'));
+
+  // Dual-host separation: codex total MUST NOT include Gemini plugins, builtin skills, or agy rules
+  const agyHost = hcb.by_host.antigravity;
+  const codexHost = hcb.by_host.codex;
+  assert.ok(agyHost && codexHost);
+  assert.ok(agyHost.breakdown.plugin_rules >= 2500);
+  assert.ok(agyHost.breakdown.builtin_skills > 0);
+  assert.equal(agyHost.breakdown.plugin_mcp_static_eager, 300, '1200B eager schema => 300 est tokens');
+  assert.equal(codexHost.breakdown.plugin_rules, undefined, 'codex must never include Gemini plugin rules');
+  assert.equal(codexHost.breakdown.builtin_skills, undefined, 'codex must never include Antigravity builtin skills');
+  assert.ok(codexHost.breakdown.user_rules > 0 && codexHost.breakdown.hot_skills > 0);
+  assert.equal(codexHost.always_on_est_tokens, codexHost.breakdown.user_rules + codexHost.breakdown.hot_skills);
+
+  // Disabled plugin has 0 Turn-1 cost and positive saved_est_tokens; cache inventory labels conflict/residual/orphan cleanly
+  const offRow = hcb.plugins.find((p) => p.plugin === 'off-plug');
+  assert.equal(offRow.enabled, false);
+  assert.equal(offRow.turn1_known_est_tokens, 0);
+  assert.ok(offRow.saved_est_tokens > 0);
+  assert.equal(hcb.plugins.find((p) => p.plugin === 'conflict-a').mcp_status, 'ambiguous_conflict');
+  assert.equal(hcb.mcp_cache_inventory.find((x) => x.cache_key === 'off-plug_offsrv').status, 'disabled_plugin_residual');
+  assert.equal(hcb.mcp_cache_inventory.find((x) => x.cache_key === 'ghost_orphan').status, 'orphaned_cache');
+  assert.equal(hcb.mcp_cache_inventory.find((x) => x.cache_key === 'sharedbare').status, 'ambiguous_conflict');
+  assert.equal(hcb.mcp_cache_inventory.find((x) => x.cache_key === 'solo_mcp').status, 'standalone');
+  assert.match(formatDoctorReport(hbDoc.result), /Host Context Budget/);
+  assert.match(formatDoctorReport(hbDoc.result), /Installed Plugins Footprint/);
+
+  // Per-source isolation: passing ONLY pluginsDir without mcpSchemaDir reports schema_unavailable (null, not 0)
+  const noSchemaDoc = runDoctor({
+    skillsDirs: [hbSkills],
+    pluginsDir: hbPlugins,
+    pluginsConfigPath: hbCfg,
+    overridesPath: emptyOvr,
+  });
+  const heavyNoSchema = noSchemaDoc.result.host_context_budget.plugins.find((p) => p.plugin === 'heavy-plug');
+  assert.equal(heavyNoSchema.mcp_status, 'schema_unavailable');
+  assert.equal(heavyNoSchema.static_eager_est_tokens, null);
+
+  // --no-mcp preserves declared server keys while marking mcp_status='mcp_disabled' and nulling MCP tokens
+  const noMcpHbDoc = runDoctor({
+    skillsDirs: [hbSkills],
+    pluginsDir: hbPlugins,
+    pluginsConfigPath: hbCfg,
+    noMcp: true,
+    overridesPath: emptyOvr,
+  });
+  assert.equal(noMcpHbDoc.result.host_context_budget.schema_cache_status, 'mcp_disabled');
+  const heavyNoMcp = noMcpHbDoc.result.host_context_budget.plugins.find((p) => p.plugin === 'heavy-plug');
+  assert.equal(heavyNoMcp.mcp_status, 'mcp_disabled');
+  assert.deepEqual(heavyNoMcp.mcp_servers, ['srv']);
+  assert.equal(heavyNoMcp.static_eager_est_tokens, null);
+  assert.equal(heavyNoMcp.cached_mcp_total_est_tokens, null);
+
+  const disabledHbDoc = runDoctor({
+    skillsDirs: [hbSkills],
+    pluginsDir: hbPlugins,
+    noHostBudget: true,
+    noMcp: true,
+    overridesPath: emptyOvr,
+  });
+  assert.equal(disabledHbDoc.result.host_context_budget, null);
+
+  // Explicit nonexistent host-budget paths (even with --no-host-budget) & standalone --plugins-config exit 1
+  assert.equal(runDoctor({ skillsDirs: [hbSkills], pluginsDir: path.join(tmp, 'no-plugs'), noMcp: true }).exitCode, 1);
+  assert.equal(runDoctor({ skillsDirs: [hbSkills], pluginsDir: path.join(tmp, 'no-plugs'), noHostBudget: true, noMcp: true }).exitCode, 1);
+  assert.equal(runDoctor({ skillsDirs: [hbSkills], pluginsConfigPath: hbCfg, noMcp: true }).exitCode, 1, 'standalone --plugins-config without --plugins-dir must exit 1');
+  assert.equal(runDoctor({ skillsDirs: [hbSkills], pluginsDir: hbPlugins, pluginsConfigPath: path.join(tmp, 'no-cfg.json'), noMcp: true }).exitCode, 1);
+  assert.equal(runDoctor({ skillsDirs: [hbSkills], builtinSkillsDir: path.join(tmp, 'no-builtin'), noMcp: true }).exitCode, 1);
+
+  // 11. Regression closure: prefixed MCP cache-key collision (`a`+`b_c` vs `a_b`+`c`), per-host same-name personal skills,
+  //     in-root directory junction/symlink plugin & escaping symlink/junction containment
+  const colPlugins = path.join(tmp, 'col-plugins');
+  const colSchema = path.join(tmp, 'col-schema');
+  fs.mkdirSync(path.join(colPlugins, 'a'), { recursive: true });
+  fs.mkdirSync(path.join(colPlugins, 'a_b'), { recursive: true });
+  fs.writeFileSync(path.join(colPlugins, 'a', 'mcp_config.json'), JSON.stringify({ mcpServers: { b_c: { tools: { t1: { eager: true } } } } }));
+  fs.writeFileSync(path.join(colPlugins, 'a_b', 'mcp_config.json'), JSON.stringify({ mcpServers: { c: { tools: { t1: { eager: true } } } } }));
+  fs.mkdirSync(path.join(colSchema, 'a_b_c'), { recursive: true });
+  fs.writeFileSync(path.join(colSchema, 'a_b_c', 't1.json'), 'x'.repeat(800));
+
+  // Per-host personal skills with identical slug but different description lengths (.codex/skills vs .gemini/config/skills)
+  const codexHotDir = path.join(tmp, 'host-a', '.codex', 'skills');
+  const agyHotDir = path.join(tmp, 'host-b', '.gemini', 'config', 'skills');
+  fs.mkdirSync(path.join(codexHotDir, 'shared-slug'), { recursive: true });
+  fs.mkdirSync(path.join(agyHotDir, 'shared-slug'), { recursive: true });
+  fs.writeFileSync(
+    path.join(codexHotDir, 'shared-slug', 'SKILL.md'),
+    '---\nname: shared-slug\nx-domain: repo\ndescription: "Short codex copy. Use when testing. Not for db."\n---\n'
+  );
+  fs.writeFileSync(
+    path.join(agyHotDir, 'shared-slug', 'SKILL.md'),
+    `---\nname: shared-slug\nx-domain: repo\ndescription: "Much longer antigravity copy ${'details '.repeat(30)}. Use when testing. Not for db."\n---\n`
+  );
+
+  const colDoc = runDoctor({
+    skillsDirs: [codexHotDir, agyHotDir],
+    pluginsDir: colPlugins,
+    mcpSchemaDir: colSchema,
+    overridesPath: emptyOvr,
+  });
+  const colBudget = colDoc.result.host_context_budget;
+  assert.equal(colBudget.plugins.find((p) => p.plugin === 'a').mcp_status, 'ambiguous_conflict');
+  assert.equal(colBudget.plugins.find((p) => p.plugin === 'a_b').mcp_status, 'ambiguous_conflict');
+  assert.equal(colBudget.plugins.find((p) => p.plugin === 'a').static_eager_est_tokens, null, 'colliding prefixed key must not bill plugin a');
+  assert.equal(colBudget.plugins.find((p) => p.plugin === 'a_b').static_eager_est_tokens, null, 'colliding prefixed key must not bill plugin a_b');
+  assert.equal(colBudget.mcp_cache_inventory.find((x) => x.cache_key === 'a_b_c').status, 'ambiguous_conflict');
+  assert.ok(colBudget.by_host.codex.breakdown.hot_skills > 0);
+  assert.ok(colBudget.by_host.antigravity.breakdown.hot_skills > colBudget.by_host.codex.breakdown.hot_skills, 'distinct hosts must keep their own same-named skill budget');
+
+  // Directory junction/symlink tests (works without admin on Windows via 'junction', and POSIX via 'dir')
+  const symType = process.platform === 'win32' ? 'junction' : 'dir';
+  const symPlugins = path.join(tmp, 'sym-plugins');
+  const outsideDir = path.join(tmp, 'outside-secret-dir');
+  fs.mkdirSync(path.join(symPlugins, '_backing', 'skills', 'in-sk'), { recursive: true });
+  fs.writeFileSync(path.join(symPlugins, '_backing', 'skills', 'in-sk', 'SKILL.md'), '---\nname: in-sk\ndescription: "In-root symlinked plugin skill."\n---\n');
+  fs.mkdirSync(path.join(symPlugins, 'escape-holder'), { recursive: true });
+  fs.mkdirSync(path.join(outsideDir, 'ext-sk'), { recursive: true });
+  fs.writeFileSync(path.join(outsideDir, 'ext-sk', 'SKILL.md'), '---\nname: ext-sk\ndescription: "Outside skill MUST NOT be read."\n---\n');
+  fs.symlinkSync(path.join(symPlugins, '_backing'), path.join(symPlugins, 'linked-in-root'), symType);
+  fs.symlinkSync(outsideDir, path.join(symPlugins, 'linked-outside'), symType);
+  fs.symlinkSync(outsideDir, path.join(symPlugins, 'escape-holder', 'skills'), symType);
+
+  const symDoc = runDoctor({
+    skillsDirs: [hbSkills],
+    pluginsDir: symPlugins,
+    noMcp: true,
+    overridesPath: emptyOvr,
+  });
+  const symBudget = symDoc.result.host_context_budget;
+  assert.ok(symBudget.plugins.some((p) => p.plugin === 'linked-in-root' && p.skills_count === 1), 'in-root junction/symlink plugin must be counted');
+  assert.equal(symBudget.plugins.some((p) => p.plugin === 'linked-outside'), false, 'escaping top-level plugin symlink must be rejected');
+  assert.equal(symBudget.plugins.find((p) => p.plugin === 'escape-holder').skills_count, 0, 'escaping skills/ symlink inside plugin must be rejected');
+  assert.equal(symBudget.status, 'incomplete');
+  assert.ok(symBudget.scopes_skipped.filter((s) => s.reason === 'symlink_escape').length >= 2);
+
+  console.log('test_doctor.mjs PASSED (11/11)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

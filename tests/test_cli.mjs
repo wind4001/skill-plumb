@@ -9,12 +9,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'skill-plumb.mjs');
 const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
-function runCli(args, cwd = ROOT) {
+function runCli(args, cwd = ROOT, envOverride = null) {
   try {
     const stdout = execFileSync('node', [BIN, ...args], {
       cwd,
       encoding: 'utf8',
       timeout: 25000,
+      env: envOverride ? { ...process.env, ...envOverride } : process.env,
     });
     return { status: 0, stdout, stderr: '' };
   } catch (e) {
@@ -295,7 +296,99 @@ try {
   assert.equal(runCli(['doctor', '--cold-index', '--skills-dir', skillsDir, '--no-mcp']).status, 1);
   assert.equal(runCli(['brief', '--include-cold-index', ...common]).status, 1);
 
-  console.log('test_cli.mjs PASSED (10/10)');
+  // 11. Host-budget CLI flag guards + fake-HOME decoy isolation across doctor and stats --cache
+  assert.equal(runCli(['brief', '--plugins-dir', tmp, ...common]).status, 1);
+  assert.equal(runCli(['gate', path.join(skillsDir, 'lockfile-cve-check'), '--no-host-budget']).status, 1);
+  assert.equal(runCli(['stats', '--plugins-dir', tmp]).status, 1, 'stats --plugins-dir requires --cache');
+  assert.equal(runCli(['stats', '--no-host-budget']).status, 1, 'stats --no-host-budget requires --cache');
+  assert.equal(runCli(['stats', '--cache', '--mcp-schema-dir', tmp]).status, 1, 'stats CLI keeps rejecting --mcp-schema-dir');
+
+  // Fake HOME with decoy skills, decoy logs, decoy mcp_config.json, decoy plugins, decoy rules, and decoy MCP schema cache
+  const fakeHome = path.join(tmp, 'fake-home');
+  const fakeEnv = { HOME: fakeHome, USERPROFILE: fakeHome };
+  fs.mkdirSync(path.join(fakeHome, '.agents', 'skills', 'home-skill'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeHome, '.agents', 'skills', 'home-skill', 'SKILL.md'),
+    '---\nname: home-skill\nx-domain: repo\ndescription: "Home skill. Use when testing home. Not for db."\n---\n'
+  );
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'config', 'plugins', 'decoy-plug', 'skills', 'dsk'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeHome, '.gemini', 'config', 'plugins', 'decoy-plug', 'skills', 'dsk', 'SKILL.md'),
+    '---\nname: dsk\ndescription: "Decoy plugin skill."\n---\n'
+  );
+  fs.writeFileSync(
+    path.join(fakeHome, '.gemini', 'config', 'plugins', 'decoy-plug', 'mcp_config.json'),
+    JSON.stringify({ mcpServers: { srv: {} } })
+  );
+  fs.writeFileSync(
+    path.join(fakeHome, '.gemini', 'config', 'mcp_config.json'),
+    JSON.stringify({ mcpServers: { decoy_standalone: {} } })
+  );
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity', 'mcp', 'decoy-plug_srv'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.gemini', 'antigravity', 'mcp', 'decoy-plug_srv', 'decoy_tool.json'), 'z'.repeat(600));
+  fs.mkdirSync(path.join(fakeHome, '.gemini', 'antigravity', 'mcp', 'decoy_standalone'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.gemini', 'antigravity', 'mcp', 'decoy_standalone', 'st_tool.json'), 's'.repeat(600));
+  const decoyLogDir = path.join(fakeHome, '.gemini', 'antigravity', 'brain', 'decoy-conv', '.system_generated', 'logs');
+  fs.mkdirSync(decoyLogDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(decoyLogDir, 'transcript.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date().toISOString(), content: '<USER_REQUEST>Decoy</USER_REQUEST>' }) + '\n'
+  );
+  fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.codex', 'AGENTS.md'), 'Decoy codex global rule.\n'.repeat(20));
+
+  // Isolated fixture plugin dir (separate from fakeHome)
+  const isoPlugins = path.join(tmp, 'iso-plugins');
+  fs.mkdirSync(path.join(isoPlugins, 'iso-plug', 'skills', 'isk'), { recursive: true });
+  fs.writeFileSync(path.join(isoPlugins, 'iso-plug', 'skills', 'isk', 'SKILL.md'), '---\nname: isk\ndescription: "Isolated plugin."\n---\n');
+  fs.writeFileSync(path.join(isoPlugins, 'iso-plug', 'mcp_config.json'), JSON.stringify({ mcpServers: { srv: {} } }));
+
+  const isoLogs = path.join(tmp, 'iso-logs');
+  fs.mkdirSync(isoLogs, { recursive: true });
+
+  // Single-source isolated doctor (`--plugins-dir` ONLY, no `--skills-dir`, no `--no-mcp`) MUST NOT leak decoy skills, decoy mcp_config, decoy schema cache, or decoy rules
+  const singleIsoDoc = runCli(['doctor', '--plugins-dir', isoPlugins, '--json'], tmp, fakeEnv);
+  assert.equal(singleIsoDoc.status, 0, singleIsoDoc.stdout + singleIsoDoc.stderr);
+  const singleIsoDocJson = JSON.parse(singleIsoDoc.stdout);
+  assert.equal(singleIsoDocJson.summary.skills_scanned, 0, 'single-source --plugins-dir doctor must not probe host skills');
+  assert.equal(singleIsoDocJson.summary.mcps_scanned, 0, 'single-source --plugins-dir doctor must not probe host mcp_config.json');
+  assert.equal(singleIsoDocJson.mcp_schemas.length, 0, 'single-source --plugins-dir doctor must not probe host schema cache');
+  assert.deepEqual(singleIsoDocJson.host_context_budget.plugins.map((p) => p.plugin), ['iso-plug']);
+  assert.equal(singleIsoDocJson.host_context_budget.schema_cache_status, 'schema_unavailable');
+
+  // `--no-host-budget` with `--skills-dir` (and WITHOUT `--no-mcp`) MUST keep isolated=true and NEVER leak host schema cache or host mcp_config
+  const noHbIsoDoc = runCli(['doctor', '--skills-dir', skillsDir, '--no-host-budget', '--json'], tmp, fakeEnv);
+  assert.equal(noHbIsoDoc.status, 0, noHbIsoDoc.stdout + noHbIsoDoc.stderr);
+  const noHbIsoJson = JSON.parse(noHbIsoDoc.stdout);
+  assert.equal(noHbIsoJson.host_context_budget, null);
+  assert.equal(noHbIsoJson.mcp_schemas.length, 0, '--no-host-budget must preserve isolation and never leak live MCP schema cache');
+  assert.equal(noHbIsoJson.summary.mcps_scanned, 0, '--no-host-budget must never leak live mcp_config.json');
+
+  // Standalone `--plugins-config` without `--plugins-dir` exits 1 cleanly on both doctor and stats --cache
+  const dummyPlugCfg = path.join(tmp, 'dummy-plug-cfg.json');
+  fs.writeFileSync(dummyPlugCfg, JSON.stringify({ plugins: {} }));
+  assert.equal(runCli(['doctor', '--plugins-config', dummyPlugCfg], tmp, fakeEnv).status, 1);
+  assert.equal(runCli(['stats', '--cache', '--plugins-config', dummyPlugCfg], tmp, fakeEnv).status, 1);
+
+  // Single-source isolated stats --cache (`--plugins-dir` ONLY) MUST NOT leak decoy skills, decoy logs, decoy mcp_config, or decoy schema cache
+  const singleIsoStats = runCli(['stats', '--cache', '--days', '14', '--plugins-dir', isoPlugins, '--json'], tmp, fakeEnv);
+  assert.equal(singleIsoStats.status, 0, singleIsoStats.stdout + singleIsoStats.stderr);
+  const singleIsoStatsJson = JSON.parse(singleIsoStats.stdout);
+  assert.equal(singleIsoStatsJson.summary.files_scanned, 0, 'single-source --plugins-dir stats must not probe live logs');
+  assert.equal(singleIsoStatsJson.summary.known_skills_count, 0, 'single-source --plugins-dir stats must not probe live skills');
+  assert.equal(singleIsoStatsJson.summary.known_mcps_count, 0, 'single-source --plugins-dir stats must not probe live mcp_config.json');
+  assert.deepEqual(singleIsoStatsJson.cache_telemetry.host_context_budget.plugins.map((p) => p.plugin), ['iso-plug']);
+  assert.equal(singleIsoStatsJson.cache_telemetry.host_context_budget.schema_cache_status, 'schema_unavailable');
+
+  // Default non-isolated doctor under fakeHome DOES auto-discover decoy-plug, schema cache, and ~/.codex/AGENTS.md
+  const homeDoc = runCli(['doctor', '--json'], tmp, fakeEnv);
+  assert.equal(homeDoc.status, 0, homeDoc.stdout + homeDoc.stderr);
+  const homeDocJson = JSON.parse(homeDoc.stdout);
+  assert.deepEqual(homeDocJson.host_context_budget.plugins.map((p) => p.plugin), ['decoy-plug']);
+  assert.equal(homeDocJson.host_context_budget.schema_cache_status, 'available');
+  assert.ok(homeDocJson.host_context_budget.by_host.codex?.breakdown?.user_rules > 0);
+
+  console.log('test_cli.mjs PASSED (11/11)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

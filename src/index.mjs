@@ -35,3 +35,11 @@ export { runGate, findHardcodedUserPaths } from './gate.mjs';
 export { runDoctor, formatDoctorReport } from './doctor.mjs';
 export { runInitPlugin } from './init_plugin.mjs';
 export { runStats, formatStatsReport } from './stats.mjs';
+export {
+  DEFAULT_HEAVY_PLUGIN_TOKENS,
+  resolveHostBudgetContext,
+  inferSkillRootHost,
+  resolveMcpCacheOwnership,
+  auditHostContextBudget,
+  formatHostContextBudgetSection,
+} from './context_budget.mjs';

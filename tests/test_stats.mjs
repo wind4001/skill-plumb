@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { formatStatsReport, runStats } from '../src/index.mjs';
+import { formatStatsReport, runDoctor, runStats } from '../src/index.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'skill-plumb.mjs');
@@ -931,7 +931,356 @@ try {
   // Explicit missing --cold-skills-dir returns exit 1
   assert.equal(runStats({ days: 14, cache: true, logsDirs: [tierLogsDir], skillsDirs: [tierStatsHot], coldSkillsDirs: [path.join(tmp, 'missing-cold')] }).exitCode, 1);
 
-  console.log('test_stats.mjs PASSED (11/11)');
+  // Test 11: Relative probe attribution after Push-Location / Set-Location / cd <skill_dir>, Pop-Location reset,
+  //          and cd + cat distrust-tax / Copy-Item non-exec classification across both Antigravity and Codex
+  const chdirSkills = path.join(tmp, 'chdir-skills');
+  fs.mkdirSync(path.join(chdirSkills, 'oss-eval'), { recursive: true });
+  fs.writeFileSync(
+    path.join(chdirSkills, 'oss-eval', 'SKILL.md'),
+    '---\nname: oss-eval\nx-domain: eval\ndescription: "Eval OSS repos. Use when vetting repos. Not for db."\n---\n'
+  );
+  const chdirLogs = path.join(tmp, 'chdir-logs');
+  const chdirAgy = path.join(chdirLogs, 'agy-chdir', '.system_generated', 'logs');
+  const chdirCodex = path.join(chdirLogs, 'codex-chdir');
+  fs.mkdirSync(chdirAgy, { recursive: true });
+  fs.mkdirSync(chdirCodex, { recursive: true });
+
+  fs.writeFileSync(path.join(chdirAgy, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Evaluate repo</USER_REQUEST>' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        { name: 'read_file', args: { Path: 'C:\\Users\\alice\\.agents\\skills\\oss-eval\\SKILL.md' } },
+        { name: 'run_command', args: { CommandLine: "$s = 'a;b'; Push-Location 'C:\\Users\\alice\\.agents\\skills\\oss-eval'; node scripts/eval_all.mjs https://example.com/repo --out out.json" } },
+        { name: 'run_command', args: { CommandLine: "Push-Location 'C:\\Users\\alice\\.agents\\skills\\oss-eval'; Pop-Location; node scripts/unrelated.mjs" } },
+        { name: 'run_command', args: { CommandLine: "Set-Location -LiteralPath 'C:\\Users\\alice\\.agents\\skills\\oss-eval\\scripts'; Copy-Item eval_all.mjs /tmp/eval_all.mjs" } },
+      ],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'Showing lines 1-30' }),
+    JSON.stringify({ step_index: 3, type: 'GENERIC', content: 'Command exited with code 0.\n{"exit_code": 2, "scan_completed": true}' }),
+    JSON.stringify({ step_index: 4, type: 'GENERIC', content: 'Command exited with code 0.' }),
+    JSON.stringify({ step_index: 5, type: 'GENERIC', content: 'Copied 1 file.' }),
+  ].join('\n') + '\n');
+
+  fs.writeFileSync(path.join(chdirCodex, 'rollout-chdir.jsonl'), [
+    JSON.stringify({ timestamp: nowIso, type: 'session_meta', payload: { id: 'c-chdir', source: 'vscode' } }),
+    JSON.stringify({
+      timestamp: nowIso,
+      type: 'response_item',
+      payload: { type: 'function_call', call_id: 'cd_1', name: 'shell_command', arguments: JSON.stringify({ cmd: 'cd /home/dev/.agents/skills/oss-eval && node ./scripts/eval_all.mjs .' }) },
+    }),
+    JSON.stringify({
+      timestamp: nowIso,
+      type: 'response_item',
+      payload: { type: 'function_call_output', call_id: 'cd_1', output: 'exit code 0\n{"exit_code": 0}' },
+    }),
+    JSON.stringify({
+      timestamp: nowIso,
+      type: 'response_item',
+      payload: { type: 'function_call', call_id: 'cd_2', name: 'shell_command', arguments: JSON.stringify({ cmd: 'cd /home/dev/.agents/skills/oss-eval && cat scripts/eval_all.mjs' }) },
+    }),
+    JSON.stringify({
+      timestamp: nowIso,
+      type: 'response_item',
+      payload: { type: 'function_call_output', call_id: 'cd_2', output: '// source code' },
+    }),
+  ].join('\n') + '\n');
+
+  const chdirRes = runStats({ days: 14, logsDirs: [chdirLogs], skillsDirs: [chdirSkills], noMcp: true });
+  assert.equal(chdirRes.exitCode, 0);
+  const ossRow = chdirRes.result.per_skill.find((x) => x.skill === 'oss-eval');
+  assert.ok(ossRow, 'oss-eval relative probes after Push-Location/cd must be attributed');
+  assert.equal(ossRow.probe_runs, 2, 'Pop-Location + Copy-Item + cat must not inflate probe_runs');
+  assert.equal(ossRow.probe_exit_2, 1, 'Antigravity Push-Location relative probe recovers exit_code 2');
+  assert.equal(ossRow.probe_exit_0, 1, 'Codex cd && relative probe recovers exit_code 0');
+  assert.equal(ossRow.script_source_read_sessions, 1, 'Codex cd && cat scripts/... tracked as distrust-tax');
+
+  // Test 12: Eager `mcp_<server>_<tool>` attribution, pre-filter plugin observability (observed / unobserved /
+  //          no_explicit_tool_usage / unobservable / disabled), zero legacy stats pollution, signed delta
+  //          reconciliation (including overestimated), and exact doctor <-> stats parity
+  const hbSkillsDir = path.join(tmp, 'stats-hb-skills');
+  const hbPluginsDir = path.join(tmp, 'stats-hb-plugins');
+  const hbPluginsCfg = path.join(tmp, 'stats-hb-config.json');
+  const hbSchemaDir = path.join(tmp, 'stats-hb-schema');
+  const hbLogsDir = path.join(tmp, 'stats-hb-logs');
+  fs.mkdirSync(path.join(hbSkillsDir, 'hot-a'), { recursive: true });
+  fs.writeFileSync(
+    path.join(hbSkillsDir, 'hot-a', 'SKILL.md'),
+    '---\nname: hot-a\nx-domain: repo\ndescription: "Hot A skill. Use when testing. Not for db."\n---\n'
+  );
+
+  // Plugin 1: eager MCP plugin (used via direct `mcp_gem-api_docs_search_docs`)
+  fs.mkdirSync(path.join(hbPluginsDir, 'gem-api', 'skills', 'gem-dev'), { recursive: true });
+  fs.writeFileSync(path.join(hbPluginsDir, 'gem-api', 'skills', 'gem-dev', 'SKILL.md'), '---\nname: gem-dev\ndescription: "Gem dev skill."\n---\n');
+  fs.writeFileSync(path.join(hbPluginsDir, 'gem-api', 'mcp_config.json'), JSON.stringify({
+    mcpServers: { docs: { tools: { search_docs: { eager: true } } } },
+  }));
+  fs.mkdirSync(path.join(hbSchemaDir, 'gem-api_docs'), { recursive: true });
+  fs.writeFileSync(path.join(hbSchemaDir, 'gem-api_docs', 'search_docs.json'), 'x'.repeat(800));
+
+  // Plugin 2: skill-only plugin read ONLY in a session with zero personal skill reads (and another dev-only plugin!)
+  fs.mkdirSync(path.join(hbPluginsDir, 'skill-only-plug', 'skills', 'sk1'), { recursive: true });
+  fs.writeFileSync(path.join(hbPluginsDir, 'skill-only-plug', 'skills', 'sk1', 'SKILL.md'), '---\nname: sk1\ndescription: "Skill only plugin."\n---\n');
+  fs.mkdirSync(path.join(hbPluginsDir, 'dev-only-plug', 'skills', 'dsk'), { recursive: true });
+  fs.writeFileSync(path.join(hbPluginsDir, 'dev-only-plug', 'skills', 'dsk', 'SKILL.md'), '---\nname: dsk\ndescription: "Dev only plugin."\n---\n');
+
+  // Plugin 3: rules-only plugin -> MUST be `unobservable` (never in unobserved_plugins)
+  fs.mkdirSync(path.join(hbPluginsDir, 'rules-only-plug', 'rules'), { recursive: true });
+  fs.writeFileSync(path.join(hbPluginsDir, 'rules-only-plug', 'rules', 'AGENTS.md'), 'Always-on governance rule.\n'.repeat(30));
+
+  // Plugin 4: tool+rules plugin with 0 calls -> MUST be `no_explicit_tool_usage` (separate from unobserved_plugins)
+  fs.mkdirSync(path.join(hbPluginsDir, 'tool-plus-rules', 'skills', 'tr1'), { recursive: true });
+  fs.mkdirSync(path.join(hbPluginsDir, 'tool-plus-rules', 'rules'), { recursive: true });
+  fs.writeFileSync(path.join(hbPluginsDir, 'tool-plus-rules', 'skills', 'tr1', 'SKILL.md'), '---\nname: tr1\ndescription: "Tool plus rules."\n---\n');
+  fs.writeFileSync(path.join(hbPluginsDir, 'tool-plus-rules', 'rules', 'AGENTS.md'), 'Companion rule.\n'.repeat(30));
+
+  // Plugin 5: pure skill plugin with 0 calls -> MUST be `unobserved`
+  fs.mkdirSync(path.join(hbPluginsDir, 'idle-plug', 'skills', 'isk'), { recursive: true });
+  fs.writeFileSync(path.join(hbPluginsDir, 'idle-plug', 'skills', 'isk', 'SKILL.md'), '---\nname: isk\ndescription: "Idle plugin skill."\n---\n');
+
+  // Plugin 6: disabled plugin -> MUST be `disabled`
+  fs.mkdirSync(path.join(hbPluginsDir, 'disabled-plug', 'skills', 'off'), { recursive: true });
+  fs.writeFileSync(path.join(hbPluginsDir, 'disabled-plug', 'skills', 'off', 'SKILL.md'), '---\nname: off\ndescription: "Off plugin."\n---\n');
+  fs.writeFileSync(hbPluginsCfg, JSON.stringify({ plugins: { 'disabled-plug': { enabled: false } } }));
+
+  // Logs:
+  // Session A: ONLY reads plugin skill `skill-only-plug/skills/sk1/SKILL.md` (NO personal skills, NO MCP) -> tests legacy non-pollution!
+  const hbAgyA = path.join(hbLogsDir, 'hb-agy-a', '.system_generated', 'logs');
+  const hbAgyB = path.join(hbLogsDir, 'hb-agy-b', '.system_generated', 'logs');
+  const hbAgyDev = path.join(hbLogsDir, 'hb-agy-dev', '.system_generated', 'logs');
+  fs.mkdirSync(hbAgyA, { recursive: true });
+  fs.mkdirSync(hbAgyB, { recursive: true });
+  fs.mkdirSync(hbAgyDev, { recursive: true });
+
+  fs.writeFileSync(path.join(hbAgyA, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Use plugin skill only</USER_REQUEST>' }),
+    JSON.stringify({
+      step_index: 1, type: 'PLANNER_RESPONSE', created_at: nowIso, model: 'gemini-4', input_tokens: 15000, cache_read_tokens: 0,
+      tool_calls: [{ name: 'read_file', args: { Path: path.join(hbPluginsDir, 'skill-only-plug', 'skills', 'sk1', 'SKILL.md') } }],
+    }),
+  ].join('\n') + '\n');
+
+  // Session B: calls eager MCP tool `mcp_gem-api_docs_search_docs`
+  fs.writeFileSync(path.join(hbAgyB, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Search Gemini docs</USER_REQUEST>' }),
+    JSON.stringify({
+      step_index: 1, type: 'PLANNER_RESPONSE', created_at: nowIso, model: 'gemini-4', input_tokens: 15000, cache_read_tokens: 0,
+      tool_calls: [{ name: 'mcp_gem-api_docs_search_docs', args: { query: 'live api' } }],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', content: '{"results":["doc1"]}' }),
+  ].join('\n') + '\n');
+
+  // Session Dev: edits personal SKILL.md (isDevSession=true) AND reads `dev-only-plug` skill -> still observed under --cache!
+  fs.writeFileSync(path.join(hbAgyDev, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Refactor skill</USER_REQUEST>' }),
+    JSON.stringify({
+      step_index: 1, type: 'PLANNER_RESPONSE', created_at: nowIso, model: 'gemini-4', input_tokens: 15000, cache_read_tokens: 0,
+      tool_calls: [
+        { name: 'edit_file', args: { Path: '/home/dev/.agents/skills/hot-a/SKILL.md' } },
+        { name: 'read_file', args: { Path: path.join(hbPluginsDir, 'dev-only-plug', 'skills', 'dsk', 'SKILL.md') } },
+      ],
+    }),
+  ].join('\n') + '\n');
+
+  // Legacy stats WITHOUT --cache: Session A (plugin-skill-only) must NOT inflate real_sessions (only Session B's MCP call counts)
+  const legacyNoCache = runStats({ days: 14, logsDirs: [hbLogsDir], skillsDirs: [hbSkillsDir], noMcp: true });
+  assert.equal(legacyNoCache.exitCode, 0);
+  assert.equal(legacyNoCache.result.summary.real_sessions, 1, 'plugin-skill-only session must not pollute legacy real_sessions');
+  assert.equal(legacyNoCache.result.summary.dev_sessions_excluded, 0);
+  assert.equal(legacyNoCache.result.cache_telemetry, undefined);
+
+  // Full stats --cache with explicit isolated plugin/schema dirs
+  const hbStats = runStats({
+    days: 14,
+    cache: true,
+    logsDirs: [hbLogsDir],
+    skillsDirs: [hbSkillsDir],
+    pluginsDir: hbPluginsDir,
+    pluginsConfigPath: hbPluginsCfg,
+    mcpSchemaDir: hbSchemaDir,
+  });
+  assert.equal(hbStats.exitCode, 0);
+  const gemMcpRow = hbStats.result.per_mcp.find((m) => m.server === 'gem-api_docs');
+  assert.ok(gemMcpRow, 'eager mcp_<server>_<tool> call must be attributed cleanly');
+  assert.equal(gemMcpRow.calls, 1);
+  assert.equal(gemMcpRow.ok, 1);
+  assert.equal(gemMcpRow.top_tools[0].tool, 'search_docs');
+
+  const shb = hbStats.result.cache_telemetry.host_context_budget;
+  assert.ok(shb);
+  assert.equal(shb.plugins.find((p) => p.plugin === 'gem-api').usage_state, 'observed');
+  assert.equal(shb.plugins.find((p) => p.plugin === 'gem-api').observed_mcp_calls, 1);
+  assert.equal(shb.plugins.find((p) => p.plugin === 'skill-only-plug').usage_state, 'observed');
+  assert.equal(shb.plugins.find((p) => p.plugin === 'skill-only-plug').observed_skill_sessions, 1);
+  assert.equal(shb.plugins.find((p) => p.plugin === 'dev-only-plug').usage_state, 'observed', 'dev-session plugin read must be observed under includes_dev_sessions=true');
+  assert.equal(shb.plugins.find((p) => p.plugin === 'rules-only-plug').usage_state, 'unobservable');
+  assert.equal(shb.plugins.find((p) => p.plugin === 'rules-only-plug').unobservable_reason, 'rules_or_hooks_only');
+  assert.equal(shb.plugins.find((p) => p.plugin === 'tool-plus-rules').usage_state, 'no_explicit_tool_usage');
+  assert.equal(shb.plugins.find((p) => p.plugin === 'idle-plug').usage_state, 'unobserved');
+  assert.equal(shb.plugins.find((p) => p.plugin === 'disabled-plug').usage_state, 'disabled');
+  assert.deepEqual(shb.unobserved_plugins.map((x) => x.plugin), ['idle-plug']);
+  assert.deepEqual(shb.no_explicit_tool_usage_plugins.map((x) => x.plugin), ['tool-plus-rules']);
+
+  // Signed reconciliation: AGY observed 15,000 > static (~1000) -> positive partial_static_snapshot; Codex 0 samples -> null
+  assert.equal(shb.reconciliation_by_adapter.antigravity.status, 'partial_static_snapshot');
+  assert.ok(shb.reconciliation_by_adapter.antigravity.signed_delta_tokens > 0);
+  assert.equal(shb.reconciliation_by_adapter.codex.signed_delta_tokens, null);
+  assert.equal(shb.reconciliation_by_adapter.codex.status, 'no_cold_main_samples');
+  assert.match(formatStatsReport(hbStats.result), /Installed Plugins Footprint & Observability/);
+  assert.match(formatStatsReport(hbStats.result), /Cold-Start Reconciliation/);
+
+  // Parity: runDoctor and runStats(--cache) compute IDENTICAL plugin Turn-1 budget on the exact same fixture
+  const emptyOvrStats = path.join(tmp, 'empty-ovr-stats.json');
+  fs.writeFileSync(emptyOvrStats, JSON.stringify({ overrides: {} }));
+  const hbDocParity = runDoctor({
+    skillsDirs: [hbSkillsDir],
+    pluginsDir: hbPluginsDir,
+    pluginsConfigPath: hbPluginsCfg,
+    mcpSchemaDir: hbSchemaDir,
+    overridesPath: emptyOvrStats,
+  });
+  for (const dp of hbDocParity.result.host_context_budget.plugins) {
+    const sp = shb.plugins.find((x) => x.plugin === dp.plugin);
+    assert.equal(sp.turn1_known_est_tokens, dp.turn1_known_est_tokens, `doctor/stats Turn-1 parity mismatch for ${dp.plugin}`);
+    assert.equal(sp.static_eager_est_tokens, dp.static_eager_est_tokens, `doctor/stats eager MCP parity mismatch for ${dp.plugin}`);
+  }
+
+  // Overestimated reconciliation: when observed cold 1st turn < static known tokens, signed_delta_tokens MUST be negative & status='overestimated'
+  const overLogsDir = path.join(tmp, 'overest-logs');
+  const overAgy = path.join(overLogsDir, 'over-agy', '.system_generated', 'logs');
+  fs.mkdirSync(overAgy, { recursive: true });
+  fs.writeFileSync(path.join(overAgy, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Tiny turn</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: nowIso, model: 'gemini-4', input_tokens: 100, cache_read_tokens: 0 }),
+  ].join('\n') + '\n');
+  const overRes = runStats({
+    days: 14,
+    cache: true,
+    logsDirs: [overLogsDir],
+    skillsDirs: [hbSkillsDir],
+    pluginsDir: hbPluginsDir,
+    pluginsConfigPath: hbPluginsCfg,
+    mcpSchemaDir: hbSchemaDir,
+  });
+  const overRec = overRes.result.cache_telemetry.host_context_budget.reconciliation_by_adapter.antigravity;
+  assert.equal(overRec.status, 'overestimated');
+  assert.ok(overRec.signed_delta_tokens < 0, 'overestimated delta must remain signed negative, never clamped to 0');
+
+  // Host budget flags without --cache rejected with exit 1
+  assert.equal(runStats({ days: 14, logsDirs: [hbLogsDir], skillsDirs: [hbSkillsDir], pluginsDir: hbPluginsDir }).exitCode, 1);
+
+  // Test 13: Closure regressions — outer shell wrappers (`bash -lc` / `pwsh -Command`), chained `cd <skill>; cd scripts`,
+  //          Codex extensionless & `.ts` scripts, `--no-mcp` plugin observability (`mcp_disabled` vs observed),
+  //          shared-only host (`codex`) reconciliation, and prefixed MCP key collision non-attribution
+  const wrapSkills = path.join(tmp, 'wrap-skills');
+  fs.mkdirSync(path.join(wrapSkills, 'oss-eval'), { recursive: true });
+  fs.writeFileSync(
+    path.join(wrapSkills, 'oss-eval', 'SKILL.md'),
+    '---\nname: oss-eval\nx-domain: eval\ndescription: "Eval OSS. Use when vetting. Not for db."\n---\n'
+  );
+  const wrapLogs = path.join(tmp, 'wrap-logs');
+  const wrapAgy = path.join(wrapLogs, 'wrap-agy', '.system_generated', 'logs');
+  const wrapCodex = path.join(wrapLogs, 'wrap-codex');
+  fs.mkdirSync(wrapAgy, { recursive: true });
+  fs.mkdirSync(wrapCodex, { recursive: true });
+
+  fs.writeFileSync(path.join(wrapAgy, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>Wrapped commands</USER_REQUEST>' }),
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: nowIso,
+      model: 'gemini-4',
+      input_tokens: 18000,
+      cache_read_tokens: 0,
+      tool_calls: [
+        // Inner `cat` wrapped in `bash -lc` MUST count as script_source_read (NOT probe_run!)
+        { name: 'run_command', args: { CommandLine: 'bash -lc "cd /tmp && cat /home/dev/.agents/skills/oss-eval/scripts/eval_all.mjs"' } },
+        // Inner `Copy-Item` wrapped in `pwsh -Command` MUST be ignored (NOT probe_run!)
+        { name: 'run_command', args: { CommandLine: 'pwsh -NoProfile -Command "Copy-Item C:/Users/alice/.agents/skills/oss-eval/scripts/eval_all.mjs /tmp/"' } },
+        // Wrapped `pwsh -Command` with `Push-Location` + relative probe MUST count as probe_run
+        { name: 'run_command', args: { CommandLine: "pwsh -NoProfile -Command \"Push-Location 'C:/Users/alice/.agents/skills/oss-eval'; node scripts/eval_all.mjs .\"" } },
+        // Chained `cd <skill>; cd scripts; node probe.mjs` MUST count as probe_run
+        { name: 'run_command', args: { CommandLine: 'cd /home/dev/.agents/skills/oss-eval && cd scripts && node eval_all.mjs .' } },
+      ],
+    }),
+    JSON.stringify({ step_index: 2, type: 'GENERIC', content: '// source' }),
+    JSON.stringify({ step_index: 3, type: 'GENERIC', content: 'Copied 1 file.' }),
+    JSON.stringify({ step_index: 4, type: 'GENERIC', content: 'Command exited with code 0.\n{"exit_code": 2}' }),
+    JSON.stringify({ step_index: 5, type: 'GENERIC', content: 'Command exited with code 0.\n{"exit_code": 0}' }),
+  ].join('\n') + '\n');
+
+  // Codex session: cold-start main turn (shared-only host reconciliation!) + extensionless probe + `.ts` cat + wrapped bash -lc
+  fs.writeFileSync(path.join(wrapCodex, 'rollout-wrap.jsonl'), [
+    JSON.stringify({ timestamp: nowIso, type: 'session_meta', payload: { id: 'c-wrap', source: 'vscode' } }),
+    JSON.stringify({ timestamp: nowIso, type: 'turn_context', payload: { model: 'gpt-6.2-astra' } }),
+    JSON.stringify({ timestamp: nowIso, type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { input_tokens: 22000, cached_input_tokens: 15000 } } } }),
+    JSON.stringify({
+      timestamp: nowIso,
+      type: 'response_item',
+      payload: { type: 'function_call', call_id: 'w1', name: 'shell_command', arguments: JSON.stringify({ cmd: 'bash /home/dev/.agents/skills/oss-eval/scripts/run_probe' }) },
+    }),
+    JSON.stringify({ timestamp: nowIso, type: 'response_item', payload: { type: 'function_call_output', call_id: 'w1', output: 'exit code 0\n{"exit_code": 0}' } }),
+    JSON.stringify({
+      timestamp: nowIso,
+      type: 'response_item',
+      payload: { type: 'function_call', call_id: 'w2', name: 'shell_command', arguments: JSON.stringify({ cmd: 'bash -lc "cat /home/dev/.agents/skills/oss-eval/scripts/helper.ts"' }) },
+    }),
+    JSON.stringify({ timestamp: nowIso, type: 'response_item', payload: { type: 'function_call_output', call_id: 'w2', output: 'export const x = 1;' } }),
+  ].join('\n') + '\n');
+
+  const wrapRes = runStats({
+    days: 14,
+    cache: true,
+    logsDirs: [wrapLogs],
+    skillsDirs: [wrapSkills],
+    pluginsDir: hbPluginsDir,
+    pluginsConfigPath: hbPluginsCfg,
+    noMcp: true,
+  });
+  assert.equal(wrapRes.exitCode, 0);
+  const wrapOss = wrapRes.result.per_skill.find((x) => x.skill === 'oss-eval');
+  assert.ok(wrapOss);
+  assert.equal(wrapOss.probe_runs, 3, 'pwsh Push-Location + chained cd scripts + codex extensionless probe = 3 (wrapped cat/Copy-Item excluded)');
+  assert.equal(wrapOss.probe_exit_2, 1);
+  assert.equal(wrapOss.probe_exit_0, 2);
+  assert.equal(wrapOss.script_source_read_sessions, 2, 'wrapped bash -lc cat counted in both AGY and Codex');
+
+  // Shared-only Codex reconciliation: Codex has NO ~/.codex/AGENTS.md or ~/.codex/skills, ONLY shared skills -> must reconcile cleanly!
+  const wrapBudget = wrapRes.result.cache_telemetry.host_context_budget;
+  assert.ok(wrapBudget.by_host.codex, 'shared-only codex host must appear in by_host');
+  assert.ok(wrapBudget.by_host.codex.shared_skills_always_on_tokens > 0);
+  assert.equal(wrapBudget.reconciliation_by_adapter.codex.status, 'partial_static_snapshot');
+  assert.ok(wrapBudget.reconciliation_by_adapter.codex.signed_delta_tokens > 0);
+
+  // `--no-mcp` observability: gem-api (skill + MCP, 0 calls in wrapLogs) MUST be `unobservable` with reason `mcp_disabled`, NOT `unobserved`!
+  const gemUnderNoMcp = wrapBudget.plugins.find((p) => p.plugin === 'gem-api');
+  assert.equal(gemUnderNoMcp.mcp_status, 'mcp_disabled');
+  assert.equal(gemUnderNoMcp.usage_state, 'unobservable');
+  assert.equal(gemUnderNoMcp.unobservable_reason, 'mcp_disabled');
+  assert.equal(wrapBudget.unobserved_plugins.some((p) => p.plugin === 'gem-api'), false);
+
+  // `--no-mcp` when MCP call IS present in log (hbLogsDir): gem-api still shows `observed`, while pure-MCP plugin with 0 calls shows `unobservable (mcp_disabled)`
+  const pureMcpPlugDir = path.join(tmp, 'pure-mcp-plugs');
+  fs.mkdirSync(path.join(pureMcpPlugDir, 'gem-api'), { recursive: true });
+  fs.writeFileSync(path.join(pureMcpPlugDir, 'gem-api', 'mcp_config.json'), JSON.stringify({ mcpServers: { docs: {} } }));
+  fs.mkdirSync(path.join(pureMcpPlugDir, 'pure-idle-mcp'), { recursive: true });
+  fs.writeFileSync(path.join(pureMcpPlugDir, 'pure-idle-mcp', 'mcp_config.json'), JSON.stringify({ mcpServers: { idle: {} } }));
+  const noMcpWithLog = runStats({
+    days: 14,
+    cache: true,
+    logsDirs: [hbLogsDir],
+    skillsDirs: [hbSkillsDir],
+    pluginsDir: pureMcpPlugDir,
+    noMcp: true,
+  });
+  const nmBudget = noMcpWithLog.result.cache_telemetry.host_context_budget;
+  assert.equal(nmBudget.plugins.find((p) => p.plugin === 'gem-api').usage_state, 'observed');
+  assert.equal(nmBudget.plugins.find((p) => p.plugin === 'pure-idle-mcp').usage_state, 'unobservable');
+  assert.equal(nmBudget.plugins.find((p) => p.plugin === 'pure-idle-mcp').unobservable_reason, 'mcp_disabled');
+
+  console.log('test_stats.mjs PASSED (14/14)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

@@ -202,8 +202,32 @@ export function parseFrontmatterDomain(raw) {
   const body = fm[1];
   const mDirect = body.match(/^x-domain\s*:\s*["']?([a-z0-9_-]+)["']?/mi);
   if (mDirect) return mDirect[1].toLowerCase().trim();
-  const mMeta = body.match(/^metadata\s*:\s*\r?\n(?:[ \t]+.*\r?\n)*?[ \t]+domain\s*:\s*["']?([a-z0-9_-]+)["']?/mi);
-  if (mMeta) return mMeta[1].toLowerCase().trim();
+
+  // INVARIANT: linear O(N) line scan avoids catastrophic ReDoS on multi-line nested `metadata:` YAML blocks lacking `domain:`.
+  const lines = body.split(/\r?\n/);
+  let inMetadata = false;
+  let metaIndent = null;
+  for (const line of lines) {
+    if (!inMetadata) {
+      if (/^metadata\s*:\s*(?:#.*)?$/i.test(line)) {
+        inMetadata = true;
+        metaIndent = null;
+      }
+      continue;
+    }
+    if (/^[ \t]*$/.test(line) || /^[ \t]*#/.test(line)) continue;
+    const indentMatch = line.match(/^([ \t]+)/);
+    if (!indentMatch) {
+      inMetadata = false;
+      continue;
+    }
+    const indentLen = indentMatch[1].length;
+    if (metaIndent === null) metaIndent = indentLen;
+    if (indentLen === metaIndent) {
+      const mDom = line.slice(indentLen).match(/^domain\s*:\s*["']?([a-z0-9_-]+)["']?/i);
+      if (mDom) return mDom[1].toLowerCase().trim();
+    }
+  }
   return null;
 }
 

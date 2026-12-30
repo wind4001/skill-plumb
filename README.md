@@ -20,7 +20,7 @@ Most `SKILL.md` files today mix fragile bash snippets, prose reminders ("remembe
 - **Shrink `SKILL.md` to a 1-page judgment contract** (`<= 150` lines) while moving repeatable environment checks into **zero-dependency `0/1/2` Node probes** that never silently hide gaps.
 - **Route 50–100+ skills in two stages (`inspect`) & hot/cold tiers (`~/.agents/skills-cold`)** — cut scanned candidates by ~91%, return `NONE` on trivial local edits, and offload rarely used skills into a host-neutral cold tier with a compact `brief --cold-index` block to slash cold-start prompt tokens.
 - **Fix third-party skill collisions without editing upstream files** via external `router_overrides.json` (SHA-256 byte-identical preservation).
-- **Audit, scaffold, gate, and measure (`doctor`, `scaffold`, `gate`, `stats --cache`)** every skill, MCP server, and prompt-cache hit/miss profile across Claude Code, Codex, Antigravity, Gemini CLI, and `.agents/skills`.
+- **Audit, scaffold, gate, and measure (`doctor`, `scaffold`, `gate`, `stats --cache`)** every skill, MCP server, host-wide Turn-1 context budget (plugins, built-in skills, always-on rules, eager/lazy MCPs), and prompt-cache hit/miss profile across Claude Code, Codex, Antigravity, Gemini CLI, and `.agents/skills`.
 
 ---
 
@@ -148,10 +148,11 @@ We explicitly tested where deterministic probes and two-stage routing **fail to 
 *(From a cloned repository, you can replace `npx skill-plumb` with `node bin/skill-plumb.mjs`.)*
 
 ```bash
-# 1. Read-only ecosystem audit (skills + MCP paths/schema budgets; table or --json)
+# 1. Read-only ecosystem & host Turn-1 context budget audit (skills + plugins + rules + MCPs; table or --json)
 npx skill-plumb doctor
 npx skill-plumb doctor --skills-dir ./skills --no-mcp --json
 npx skill-plumb doctor --mcp-schema-dir ~/.gemini/antigravity/mcp --max-mcp-tools 15 --max-mcp-bytes 12000
+npx skill-plumb doctor --plugins-dir ~/.gemini/config/plugins --plugins-config ~/.gemini/config/config.json --no-mcp
 
 # 2. Scaffold a skill (modes: full | lite | ops)
 npx skill-plumb scaffold \
@@ -175,9 +176,10 @@ npx skill-plumb sync
 npx skill-plumb init-plugin --format plugin --out ./skill-plumb-router
 npx skill-plumb init-plugin --format agents-md --include-cold-index --out ./AGENTS.md
 
-# 6. Read-only skill, MCP & prompt-cache telemetry across local session logs
+# 6. Read-only skill, MCP, plugin observability & prompt-cache telemetry across local session logs
 npx skill-plumb stats --days 14
 npx skill-plumb stats --cache --days 14 --out stats-cache.json
+npx skill-plumb stats --cache --days 14 --no-host-budget --json
 npx skill-plumb stats --adapter auto --json --out stats.json
 ```
 

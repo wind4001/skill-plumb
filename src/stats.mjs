@@ -6,9 +6,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseFrontmatter } from './catalog.mjs';
 import {
+  auditHostContextBudget,
+  formatHostContextBudgetSection,
+  resolveHostBudgetContext,
+} from './context_budget.mjs';
+import {
   collectTieredSkillEntries,
   discoverColdSkillDirs,
   discoverMcpConfig,
+  discoverMcpSchemaDir,
   discoverSkillDirs,
 } from './discovery.mjs';
 import { estimateTextTokens } from './gate.mjs';
@@ -157,8 +163,19 @@ export function runStats(opts = {}) {
   }
 
   const cacheEnabled = Boolean(opts.cache);
-  if (!cacheEnabled && (opts.heavyMissTokens !== undefined || opts.topMisses !== undefined)) {
-    return { exitCode: 1, error: '--heavy-miss-tokens and --top-misses require --cache' };
+  if (
+    !cacheEnabled &&
+    (opts.heavyMissTokens !== undefined ||
+      opts.topMisses !== undefined ||
+      opts.pluginsDir !== undefined ||
+      opts.pluginsConfigPath !== undefined ||
+      opts.builtinSkillsDir !== undefined ||
+      opts.noHostBudget)
+  ) {
+    return {
+      exitCode: 1,
+      error: '--heavy-miss-tokens, --top-misses, --plugins-dir, --plugins-config, --builtin-skills-dir, and --no-host-budget require --cache',
+    };
   }
   const heavyMissTokens = opts.heavyMissTokens ?? 60000;
   if (!Number.isInteger(heavyMissTokens) || heavyMissTokens <= 0) {
@@ -175,6 +192,10 @@ export function runStats(opts = {}) {
   }
 
   const cwd = opts.cwd || process.cwd();
+  // Resolve isolation & host-budget context FIRST before probing any host skills, MCP configs, or logs
+  const budgetCtx = cacheEnabled ? resolveHostBudgetContext({ ...opts, cwd }) : null;
+  if (budgetCtx && !budgetCtx.ok) return { exitCode: 1, error: budgetCtx.error };
+
   const explicitLogsDirs = (opts.logsDirs || (opts.logsDir ? [opts.logsDir] : [])).map((d) =>
     path.resolve(cwd, d)
   );
@@ -190,6 +211,14 @@ export function runStats(opts = {}) {
   const explicitColdSkillsDirs = opts.coldSkillsDirs?.length
     ? opts.coldSkillsDirs
     : (opts.coldSkillsDir ? [opts.coldSkillsDir] : null);
+  const hasExplicitHostBudget = Boolean(budgetCtx?.hasExplicitHostBudget);
+  const isIsolated = Boolean(
+    explicitLogsDirs.length > 0 ||
+    explicitSkillsDirs ||
+    explicitColdSkillsDirs ||
+    typeof opts.mcpCfgPath === 'string' ||
+    hasExplicitHostBudget
+  );
 
   let hotSkillDirs = [];
   if (explicitSkillsDirs) {
@@ -200,7 +229,7 @@ export function runStats(opts = {}) {
       }
       hotSkillDirs.push(abs);
     }
-  } else {
+  } else if (!hasExplicitHostBudget) {
     hotSkillDirs = discoverSkillDirs({ cwd });
   }
 
@@ -214,7 +243,7 @@ export function runStats(opts = {}) {
   }
   const coldSkillDirs = discoverColdSkillDirs({
     coldSkillsDirs: explicitColdSkillsDirs,
-    hasExplicitHot: Boolean(explicitSkillsDirs),
+    hasExplicitHot: Boolean(explicitSkillsDirs) || hasExplicitHostBudget,
     cwd,
   });
 
@@ -237,7 +266,7 @@ export function runStats(opts = {}) {
       const loaded = loadEnabledMcpNames(mcpCfgPath);
       if (!loaded.ok) return { exitCode: 1, error: loaded.error };
       knownMcps = loaded.names;
-    } else if (explicitLogsDirs.length === 0 && !explicitSkillsDirs) {
+    } else if (!isIsolated) {
       // Only auto-probe host MCP config in non-isolated default runs
       mcpCfgPath = discoverMcpConfig({ cwd });
       if (mcpCfgPath) {
@@ -247,10 +276,54 @@ export function runStats(opts = {}) {
     }
   }
 
-  const cutoffMs = Date.now() - days * 86400 * 1000;
   const selectedAdapters = adapterOpt === 'auto'
     ? [ADAPTERS.antigravity, ADAPTERS.codex]
     : [ADAPTERS[adapterOpt]];
+
+  let hostBudget = null;
+  if (cacheEnabled && budgetCtx && budgetCtx.enabled) {
+    hostBudget = auditHostContextBudget({
+      budgetCtx,
+      hotSkillDirs,
+      coldSkillDirs,
+      standaloneMcps: knownMcps,
+      expectedHosts: selectedAdapters.map((a) => a.name),
+    });
+  }
+
+  // Build known MCP server prefixes for accurate eager `mcp_<server>_<tool>` splitting (respecting conflict exclusion)
+  const knownMcpServerSet = new Set(knownMcps);
+  const mcpServerToPlugin = new Map();
+  if (hostBudget) {
+    const conflictSet = new Set(hostBudget.conflict_mcp_keys || []);
+    for (const k of hostBudget.known_mcp_cache_keys || []) knownMcpServerSet.add(k);
+    for (const p of hostBudget.plugins || []) {
+      for (const s of p.mcp_servers || []) knownMcpServerSet.add(`${p.plugin}_${s}`);
+      if (p.mcp_status !== 'ambiguous_conflict') {
+        for (const ck of p.mcp_cache_keys || []) {
+          if (!conflictSet.has(ck)) mcpServerToPlugin.set(ck, p.plugin);
+        }
+        for (const pk of p.mcp_prefixed_keys || []) {
+          if (!conflictSet.has(pk) && !mcpServerToPlugin.has(pk)) mcpServerToPlugin.set(pk, p.plugin);
+        }
+      }
+    }
+  } else if (!opts.noMcp && !isIsolated) {
+    const schemaInfo = discoverMcpSchemaDir({ cwd, mcpCfgPath });
+    if (schemaInfo.path && fs.existsSync(schemaInfo.path)) {
+      try {
+        for (const ent of fs.readdirSync(schemaInfo.path, { withFileTypes: true })) {
+          if (ent.isDirectory() || ent.isSymbolicLink()) knownMcpServerSet.add(ent.name);
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  const parseOpts = {
+    knownMcpServers: [...knownMcpServerSet],
+    pluginsDir: budgetCtx?.pluginsDir || null,
+  };
+
+  const cutoffMs = Date.now() - days * 86400 * 1000;
 
   const scopesSkipped = [];
   const adaptersUsed = [];
@@ -265,6 +338,7 @@ export function runStats(opts = {}) {
   const byMcp = new Map();
 
   const cacheByAdapter = new Map();
+  const pluginObsByHost = new Map(); // `${host}:${plugin}` -> { skillSessions, mcpSessions, mcpCalls }
   const idleDecayAcc = IDLE_DECAY_BUCKET_SPECS.map((spec) => ({
     bucket: spec.label,
     minS: spec.minS,
@@ -282,7 +356,10 @@ export function runStats(opts = {}) {
   }
 
   for (const adapter of selectedAdapters) {
-    const disc = adapter.discover({ logsDirs: explicitLogsDirs, cutoffMs });
+    // In isolated fixture mode with no explicit --logs-dir, never auto-probe live host session logs
+    const disc = (isIsolated && explicitLogsDirs.length === 0)
+      ? { files: [], skipped: [] }
+      : adapter.discover({ logsDirs: explicitLogsDirs, cutoffMs });
     if (disc.skipped.length > 0) scopesSkipped.push(...disc.skipped);
     if (disc.files.length > 0 || adapterOpt !== 'auto') {
       adaptersUsed.push(adapter.name);
@@ -290,7 +367,7 @@ export function runStats(opts = {}) {
 
     for (const file of disc.files) {
       filesScanned++;
-      const parsed = adapter.parseFile(file, cutoffMs);
+      const parsed = adapter.parseFile(file, cutoffMs, parseOpts);
       if (parsed.error) {
         scopesSkipped.push({ scope: `${adapter.name}_parse`, path: file, reason: parsed.error });
         continue;
@@ -301,8 +378,32 @@ export function runStats(opts = {}) {
       const sess = parsed.session;
       if (!sess) continue;
 
-      // INVARIANT: cache telemetry accumulates BEFORE hasActivity / isDevSession filtering (includes_dev_sessions: true).
+      // INVARIANT: cache telemetry & plugin observability accumulate BEFORE hasActivity / isDevSession filtering (includes_dev_sessions: true).
       if (cacheEnabled) {
+        if (hostBudget) {
+          const ensurePlugObs = (plugName) => {
+            const key = `${adapter.name}:${plugName}`;
+            let rec = pluginObsByHost.get(key);
+            if (!rec) {
+              rec = { skillSessions: 0, mcpSessions: 0, mcpCalls: 0 };
+              pluginObsByHost.set(key, rec);
+            }
+            return rec;
+          };
+          for (const pName of sess.pluginSkillsRead || []) {
+            ensurePlugObs(pName).skillSessions++;
+          }
+          const mcpPlugsInSess = new Set();
+          for (const mc of sess.mcpCalls || []) {
+            const ownerPlug = mcpServerToPlugin.get(mc.server);
+            if (!ownerPlug) continue;
+            ensurePlugObs(ownerPlug).mcpCalls++;
+            mcpPlugsInSess.add(ownerPlug);
+          }
+          for (const ownerPlug of mcpPlugsInSess) {
+            ensurePlugObs(ownerPlug).mcpSessions++;
+          }
+        }
         const acc = cacheByAdapter.get(adapter.name) || createAdapterCacheAcc();
         cacheByAdapter.set(adapter.name, acc);
         acc.checkpoint_count += Number(sess.checkpointCount) || 0;
@@ -666,6 +767,95 @@ export function runStats(opts = {}) {
       tierCoverageNote = `Scoped strictly to scanned adapters (${adaptersUsed.join(', ') || 'none'}) over last ${days}d.`;
     }
 
+    if (hostBudget) {
+      const unobservedPlugins = [];
+      const noExplicitToolUsagePlugins = [];
+      for (const p of hostBudget.plugins || []) {
+        const obs = pluginObsByHost.get(`${p.host}:${p.plugin}`) || { skillSessions: 0, mcpSessions: 0, mcpCalls: 0 };
+        p.observed_skill_sessions = obs.skillSessions;
+        p.observed_mcp_sessions = obs.mcpSessions;
+        p.observed_mcp_calls = obs.mcpCalls;
+
+        const hostAcc = cacheByAdapter.get(p.host);
+        const hostScanned = adaptersUsed.includes(p.host);
+        const hostSessions = hostAcc ? hostAcc.sessions : 0;
+
+        if (!p.enabled) {
+          p.usage_state = 'disabled';
+          p.unobservable_reason = null;
+        } else if (obs.skillSessions > 0 || obs.mcpCalls > 0) {
+          p.usage_state = 'observed';
+          p.unobservable_reason = null;
+        } else if (p.mcp_status === 'mcp_disabled') {
+          p.usage_state = 'unobservable';
+          p.unobservable_reason = 'mcp_disabled';
+        } else if (p.skills_count === 0 && p.mcp_servers.length === 0) {
+          p.usage_state = 'unobservable';
+          p.unobservable_reason = 'rules_or_hooks_only';
+        } else if (incompleteNow) {
+          p.usage_state = 'unobservable';
+          p.unobservable_reason = 'incomplete_scan_coverage';
+        } else if (!hostScanned) {
+          p.usage_state = 'unobservable';
+          p.unobservable_reason = 'host_adapter_not_scanned';
+        } else if (hostSessions === 0) {
+          p.usage_state = 'unobservable';
+          p.unobservable_reason = 'zero_sessions_in_window';
+        } else if (p.mcp_status === 'ambiguous_conflict') {
+          p.usage_state = 'unobservable';
+          p.unobservable_reason = 'mcp_ownership_conflict';
+        } else if (p.rules_count > 0 || p.has_hooks) {
+          p.usage_state = 'no_explicit_tool_usage';
+          p.unobservable_reason = 'also_injects_passive_rules_or_hooks';
+          noExplicitToolUsagePlugins.push({
+            plugin: p.plugin,
+            host: p.host,
+            turn1_known_est_tokens: p.turn1_known_est_tokens,
+            cached_mcp_total_est_tokens: p.cached_mcp_total_est_tokens,
+            rules_est_tokens: p.rules_est_tokens,
+          });
+        } else {
+          p.usage_state = 'unobserved';
+          p.unobservable_reason = null;
+          unobservedPlugins.push({
+            plugin: p.plugin,
+            host: p.host,
+            turn1_known_est_tokens: p.turn1_known_est_tokens,
+            cached_mcp_total_est_tokens: p.cached_mcp_total_est_tokens,
+          });
+        }
+      }
+
+      const reconciliationByAdapter = {};
+      for (const adapter of selectedAdapters) {
+        const obs = byAdapterOut[adapter.name]?.avg_cold_first_turn_main ?? null;
+        const hostRow = hostBudget.by_host?.[adapter.name] || null;
+        const statKnown = hostRow ? hostRow.estimated_turn1_known_tokens : null;
+        if (obs === null || statKnown === null) {
+          reconciliationByAdapter[adapter.name] = {
+            observed_avg_cold_first_turn_main: obs,
+            host_static_known_est_tokens: statKnown,
+            signed_delta_tokens: null,
+            status: obs === null ? 'no_cold_main_samples' : 'no_host_surfaces_measured',
+          };
+        } else {
+          const delta = obs - statKnown;
+          reconciliationByAdapter[adapter.name] = {
+            observed_avg_cold_first_turn_main: obs,
+            host_static_known_est_tokens: statKnown,
+            signed_delta_tokens: delta,
+            status: delta < 0 ? 'overestimated' : 'partial_static_snapshot',
+          };
+        }
+      }
+
+      hostBudget.unobserved_plugins = unobservedPlugins;
+      hostBudget.no_explicit_tool_usage_plugins = noExplicitToolUsagePlugins;
+      hostBudget.reconciliation_by_adapter = reconciliationByAdapter;
+      hostBudget.observability_note =
+        `Plugin usage includes dev sessions (matching cache_telemetry) across scanned adapters (${adaptersUsed.join(', ') || 'none'}) over last ${days}d; passive rules/hooks cannot be observed in tool logs.`;
+    }
+
     cacheTelemetry = {
       includes_dev_sessions: true,
       heavy_miss_tokens_threshold: heavyMissTokens,
@@ -694,6 +884,7 @@ export function runStats(opts = {}) {
         promote_candidates: promoteCandidates,
         tier_coverage_note: tierCoverageNote,
       },
+      host_context_budget: hostBudget,
     };
   }
 
@@ -880,6 +1071,9 @@ export function formatStatsReport(res) {
       if (fp.tier_coverage_note) {
         lines.push(`Coverage note: ${fp.tier_coverage_note}`);
       }
+    }
+    if (ct.host_context_budget) {
+      lines.push(...formatHostContextBudgetSection(ct.host_context_budget, { includeObservability: true }));
     }
   }
   if (res.scopes_skipped.length > 0) {

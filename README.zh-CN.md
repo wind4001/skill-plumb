@@ -20,7 +20,7 @@
 - **把可重复的客观环境检查下沉为零依赖 `0/1/2` 本地脚本**，`SKILL.md` 只留 1 页判断契约（`<= 150` 行），不再靠模型肉眼猜结果。
 - **两段式路由 `inspect` + 冷热双库分层（`~/.agents/skills-cold`）**：按域粗筛再减去 `Not for` 惩罚，扫描量砍掉 ~91%，简单改文案直接返回 `NONE`；低频 Skill 可迁入跨宿主中立冷库并由 `brief --cold-index` 生成极简冷域导航块，大幅压低首轮冷启动 Token。
 - **用外置 `router_overrides.json` 零侵入修第三方冲突**：不改上游 `SKILL.md` 一个字节，插件升级不丢失。
-- **用 `doctor` / `scaffold` / `gate` / `stats --cache` 管好全生命周期**：自动适配 Claude Code、Codex、Antigravity、Gemini CLI 与 `.agents/skills`，并跨宿主量化缓存命中率、空闲衰减曲线与热转冷候选。
+- **用 `doctor` / `scaffold` / `gate` / `stats --cache` 管好全生命周期**：自动适配 Claude Code、Codex、Antigravity、Gemini CLI 与 `.agents/skills`，审计全宿主首轮上下文预算（Plugins、Built-in Skills、常驻 Rules、Eager/Lazy MCP 账单），并跨宿主量化缓存命中率、插件可观测状态、冷启动对账与热转冷候选。
 
 ---
 
@@ -148,10 +148,11 @@ Suggested router_overrides.json snippet (zero-invasion fix):
 *(在已克隆源码仓内也可把 `npx skill-plumb` 替换为 `node bin/skill-plumb.mjs`。)*
 
 ```bash
-# 1. 只读健康体检（Skills + MCP 坏路径与 Schema 预算；表格输出 或 --json）
+# 1. 只读健康体检与全宿主首轮上下文预算审计（Skills + Plugins + Rules + MCP；表格输出 或 --json）
 npx skill-plumb doctor
 npx skill-plumb doctor --skills-dir ./skills --no-mcp --json
 npx skill-plumb doctor --mcp-schema-dir ~/.gemini/antigravity/mcp --max-mcp-tools 15 --max-mcp-bytes 12000
+npx skill-plumb doctor --plugins-dir ~/.gemini/config/plugins --plugins-config ~/.gemini/config/config.json --no-mcp
 
 # 2. 生成新 Skill 骨架（支持 full | lite | ops）
 npx skill-plumb scaffold \
@@ -175,9 +176,10 @@ npx skill-plumb sync
 npx skill-plumb init-plugin --format plugin --out ./skill-plumb-router
 npx skill-plumb init-plugin --format agents-md --include-cold-index --out ./AGENTS.md
 
-# 6. 只读统计本地会话中的 Skill、MCP 与 Prompt 缓存命中/冷启动体检
+# 6. 只读统计本地会话中的 Skill、MCP、插件可观测状态与 Prompt 缓存/冷启动对账
 npx skill-plumb stats --days 14
 npx skill-plumb stats --cache --days 14 --out stats-cache.json
+npx skill-plumb stats --cache --days 14 --no-host-budget --json
 npx skill-plumb stats --adapter auto --json --out stats.json
 ```
 

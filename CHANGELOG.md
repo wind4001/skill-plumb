@@ -2,6 +2,22 @@
 
 All notable changes to `skill-plumb` will be documented in this file.
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- **Host-Wide First-Turn Context Budget Auditor (`src/context_budget.mjs`, `src/doctor.mjs`, `src/stats.mjs`, `bin/skill-plumb.mjs`)**:
+  - Introduces a shared, zero-dependency, read-only host context budget engine emitting a single host-scoped flat `surfaces[]` model (`antigravity`, `codex`, `claude`, `shared`, `workspace`) — aggregating Turn-1 always-on budgets strictly per host without mixing mutually exclusive hosts, and preserving per-host personal skill entries before cross-host deduplication.
+  - Audits enabled/disabled host plugins (plugin skills, always-on `rules/*.md`, declared `mcp_config.json` static-eager tools, lazy MCP name index vs. cached MCP ceiling, and disabled-plugin savings), host built-in skills, global rules (`~/.gemini/GEMINI.md`, `~/.gemini/config/rules/*.md`, `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`), and workspace rules (tracked separately).
+  - Adds deterministic MCP schema cache ownership (`resolveMcpCacheOwnership`) handling prefixed (`<plugin>_<server>`), unique bare, standalone, cross-plugin prefixed collisions (`ambiguous_conflict`, zero double-billing), disabled-plugin residuals (`disabled_plugin_residual`), and orphaned caches (`orphaned_cache`), measuring schema `.json` sizes via `statSync` only without parsing bodies.
+  - Enforces strict per-source hermetic isolation via shared `resolveHostBudgetContext` (`--plugins-dir`, `--plugins-config`, `--builtin-skills-dir`, `--no-host-budget`, plus `--no-mcp` symmetry across both `doctor` and `stats --cache`), `realpath` root containment across plugin subdirectories/manifests, directory symlink & Windows junction enumeration, sensitive filename blocking (`auth.json`, `.env`, `*.pem`/`*.key`), and non-blocking `heavy_enabled_plugin` warnings in `doctor`.
+  - Extends `stats --cache` with plugin observability (`observed`, `unobserved`, `no_explicit_tool_usage`, `unobservable`, `disabled`) accumulated prior to legacy `hasActivity` / `isDevSession` filtering (zero pollution of legacy `stats` counts) and signed cold-start reconciliation (`reconciliation_by_adapter` with `signed_delta_tokens` and `overestimated` detection).
+- **Direct Eager MCP Tool Attribution (`src/stats/adapters/antigravity.mjs`, `src/stats.mjs`)**:
+  - Tracks direct eager MCP calls (`mcp_<server>_<tool>`) alongside `call_mcp_tool` / `list_resources` / `read_resource`, resolving multi-underscore server prefixes cleanly from known MCP server/cache names.
+
+### Fixed
+- **Catastrophic ReDoS in `parseFrontmatterDomain` (`src/domains.mjs`)**: Replaced exponential backtracking regex on nested multi-line `metadata:` YAML blocks without `domain:` (which previously hung `doctor`, `inspect`, `sync`, `brief`, and `stats --cache` at 100% CPU) with a linear `O(N)` indentation-aware line scanner that also avoids misreading nested sub-object `domain:` keys.
+- **Relative Skill Probe Attribution & Shell Wrapper Unwrapping (`src/stats/adapters/shell_probe.mjs`, `antigravity.mjs`, `codex.mjs`)**: Added a shared quote-aware shell parser supporting `cd` / `Set-Location` / `Push-Location` / `Pop-Location` (including chained `cd <skill>; cd scripts`), outer wrapper unwrapping (`bash/sh -c/-lc`, `wsl -- bash -lc`, `pwsh/powershell -Command`) so inner `cat` / `Copy-Item` calls are never miscounted as probe runs, and extensionless/`.ts` `scripts/` attribution.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

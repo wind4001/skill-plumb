@@ -242,10 +242,12 @@ export function resolveCatalogContext(opts = {}) {
     }
   }
 
-  const skillDirs = discoverSkillDirs({ skillsDirs: explicitSkills, cwd });
+  const skillDirs = (!explicitSkills && opts.disableSkillAutoDiscovery)
+    ? []
+    : discoverSkillDirs({ skillsDirs: explicitSkills, cwd });
   const coldSkillDirs = discoverColdSkillDirs({
     coldSkillsDirs: explicitColdSkills,
-    hasExplicitHot: Boolean(explicitSkills),
+    hasExplicitHot: Boolean(explicitSkills) || Boolean(opts.disableSkillAutoDiscovery),
     cwd,
   });
   const mcpCfgPath = discoverMcpConfig({ mcpCfgPath: opts.mcpCfgPath, noMcp: opts.noMcp, cwd });

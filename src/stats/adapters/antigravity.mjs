@@ -5,16 +5,43 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { extractShellSkillScripts, SKILL_ROOTS_PATTERN } from './shell_probe.mjs';
 
-const SKILL_ROOTS = '(?:\\.agents|\\.claude|\\.codex|\\.gemini\\/config)\\/skills(?:-cold)?';
+const SKILL_ROOTS = SKILL_ROOTS_PATTERN;
 const SKILL_FILE_RE = new RegExp(`${SKILL_ROOTS}\\/([a-zA-Z0-9_-]+)\\/(.+)$`, 'i');
-const SKILL_SCRIPT_GLOBAL_RE = new RegExp(`${SKILL_ROOTS}\\/([a-zA-Z0-9_-]+)\\/((?:scripts\\/)?[^\\s"'\`;|&]+\\.(?:mjs|js|py|sh|ps1))`, 'gi');
+const PLUGIN_SKILL_FILE_RE = /\.gemini\/config\/plugins\/([a-zA-Z0-9._-]+)\/skills\/(?:.+\/)?SKILL\.md$/i;
 const MCP_SCHEMA_FILE_RE = /\.gemini\/antigravity\/mcp\/([a-zA-Z0-9_-]+)\/(.+)$/i;
 const MCP_ERROR_RE = /Encountered error in step execution|###\s*Error\b|Tool execution failed|MCP error\b|"isError"\s*:\s*true|^\s*Error:/im;
 const DEV_EDIT_RE = new RegExp(`${SKILL_ROOTS}\\/|(?:^|\\/)skill-plumb\\/`, 'i');
-const READ_CMD_RE = /^(?:cat|type|head|tail|less|more|sed|awk|grep|rg|findstr|get-content|gc|select-string|nl)\b/i;
-const NON_EXEC_CMD_RE = /^(?:cp|copy|copy-item|mv|move|move-item|rm|del|remove-item|ls|dir|get-childitem|git|chmod|attrib|icacls|stat|test-path|sha256sum|get-filehash)\b/i;
-const EXEC_RUNNER_RE = /\b(?:node|node\.exe|python|python3|py|bash|sh|pwsh|powershell|npx|bun|deno)\b/i;
+
+function resolveEagerMcpToolName(name, knownServersSorted) {
+  const rest = name.slice(4); // strip leading 'mcp_'
+  if (!rest) return { server: 'unknown', tool: name };
+  for (const srv of knownServersSorted) {
+    if (rest.startsWith(`${srv}_`) && rest.length > srv.length + 1) {
+      return { server: srv, tool: rest.slice(srv.length + 1) };
+    }
+  }
+  const idx = rest.indexOf('_');
+  if (idx > 0 && idx < rest.length - 1) {
+    return { server: rest.slice(0, idx), tool: rest.slice(idx + 1) };
+  }
+  return { server: rest, tool: rest };
+}
+
+function matchPluginSkillPath(normPath, explicitPluginsPrefix) {
+  const m = normPath.match(PLUGIN_SKILL_FILE_RE);
+  if (m) return m[1];
+  if (explicitPluginsPrefix) {
+    const lowPath = normPath.toLowerCase();
+    if (lowPath.startsWith(explicitPluginsPrefix)) {
+      const rest = normPath.slice(explicitPluginsPrefix.length);
+      const pm = rest.match(/^([a-zA-Z0-9._-]+)\/skills\/(?:.+\/)?SKILL\.md$/i);
+      if (pm) return pm[1];
+    }
+  }
+  return null;
+}
 
 function classifyMcpStatus(outContent) {
   if (!outContent || !outContent.trim()) return 'unknown';
@@ -27,21 +54,6 @@ function parseLineTimestampMs(obj) {
   if (!iso) return NaN;
   const ms = Date.parse(String(iso));
   return Number.isFinite(ms) ? ms : NaN;
-}
-
-function extractShellSegment(cmd, matchIdx) {
-  const before = cmd.slice(0, matchIdx);
-  const sepIdx = Math.max(
-    before.lastIndexOf(';'),
-    before.lastIndexOf('&&'),
-    before.lastIndexOf('||'),
-    before.lastIndexOf('|'),
-    before.lastIndexOf('\n')
-  );
-  const start = sepIdx >= 0
-    ? sepIdx + (before.slice(sepIdx, sepIdx + 2) === '&&' || before.slice(sepIdx, sepIdx + 2) === '||' ? 2 : 1)
-    : 0;
-  return before.slice(start).trim();
 }
 
 function unquoteArg(val) {
@@ -124,13 +136,20 @@ export const antigravityAdapter = {
     return { files, skipped };
   },
 
-  parseFile(filePath, cutoffMs = 0) {
+  parseFile(filePath, cutoffMs = 0, parseOpts = {}) {
     let raw;
     try {
       raw = fs.readFileSync(filePath, 'utf8');
     } catch (err) {
       return { error: err.code || err.message };
     }
+
+    const knownServersSorted = Array.isArray(parseOpts.knownMcpServers)
+      ? [...new Set(parseOpts.knownMcpServers.filter(Boolean))].sort((a, b) => b.length - a.length)
+      : [];
+    const explicitPluginsPrefix = typeof parseOpts.pluginsDir === 'string' && parseOpts.pluginsDir.trim()
+      ? parseOpts.pluginsDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() + '/'
+      : null;
 
     const rawLines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
     const parsedLines = [];
@@ -166,6 +185,7 @@ export const antigravityAdapter = {
     let firstUser = '';
     let hasUserInput = false;
     const skillsRead = new Set();
+    const pluginSkillsRead = new Set();
     const refReadSkills = new Set();
     const scriptSourceReadSkills = new Set();
     let hasSkillEdit = false;
@@ -262,20 +282,9 @@ export const antigravityAdapter = {
           if (/skill-plumb(?:\.mjs)?\s+inspect\b/i.test(normCmd)) {
             inspectCalls++;
           }
-          SKILL_SCRIPT_GLOBAL_RE.lastIndex = 0;
-          const execMatches = [];
-          for (const sm of normCmd.matchAll(SKILL_SCRIPT_GLOBAL_RE)) {
-            const sk = sm[1];
-            const rel = sm[2];
-            if (/^verify_/i.test(rel)) continue;
-            const seg = extractShellSegment(normCmd, sm.index);
-            if (READ_CMD_RE.test(seg)) {
-              scriptSourceReadSkills.add(sk);
-            } else if (NON_EXEC_CMD_RE.test(seg)) {
-              continue;
-            } else if (EXEC_RUNNER_RE.test(seg)) {
-              execMatches.push(sk);
-            }
+          const { execMatches, srcReadSkills } = extractShellSkillScripts(normCmd);
+          for (const sk of srcReadSkills) {
+            scriptSourceReadSkills.add(sk);
           }
           if (execMatches.length === 1) {
             probeCalls.push({
@@ -303,6 +312,11 @@ export const antigravityAdapter = {
             else if (/^scripts\//i.test(rel) || /^verify_/i.test(rel)) scriptSourceReadSkills.add(sk);
             return;
           }
+          const plug = matchPluginSkillPath(p, explicitPluginsPrefix);
+          if (plug) {
+            pluginSkillsRead.add(plug);
+            return;
+          }
           const mm = p.match(MCP_SCHEMA_FILE_RE);
           if (mm) {
             mcpSchemaReads.push({ server: mm[1] });
@@ -310,6 +324,13 @@ export const antigravityAdapter = {
         } else if (name === 'call_mcp_tool' || name === 'list_resources' || name === 'read_resource') {
           const server = unquoteArg(args.ServerName) || 'unknown';
           const tool = name === 'call_mcp_tool' ? (unquoteArg(args.ToolName) || 'unknown') : name;
+          mcpCalls.push({
+            server,
+            tool,
+            status: classifyMcpStatus(outContent),
+          });
+        } else if (name.startsWith('mcp_')) {
+          const { server, tool } = resolveEagerMcpToolName(name, knownServersSorted);
           mcpCalls.push({
             server,
             tool,
@@ -332,6 +353,7 @@ export const antigravityAdapter = {
         isSubagent: !hasUserInput,
         isResumed: null,
         skillsRead: [...skillsRead],
+        pluginSkillsRead: [...pluginSkillsRead],
         refReadSkills: [...refReadSkills],
         scriptSourceReadSkills: [...scriptSourceReadSkills],
         inspectCalls,

@@ -14,6 +14,7 @@ import {
   loadDomainsConfig,
   loadOrSyncCatalog,
   parseDescription,
+  parseFrontmatterDomain,
   runBrief,
   runInspect,
   runList,
@@ -516,7 +517,31 @@ try {
   assert.equal(scoreTwoStage(metaCatalog, '审一下这个skill写的规范吗').predicted, 'meta_collab/skill-reviewer');
   assert.equal(scoreTwoStage(metaCatalog, '改一下我的简历').predicted, 'general/resume-helper');
 
-  console.log('test_router.mjs PASSED (17/17)');
+  // 18. Regression: parseFrontmatterDomain nested-key semantics + worst-case no-domain ReDoS hard-timeout subprocess test
+  const nestedWithSubDomainMd = `---\nname: nested-sub\ndescription: "Test nested metadata."\nmetadata:\n  version: 0.88.2 # comment\n  openclaw:\n    domain: nested-should-not-match\n---\n# Body\n`;
+  assert.equal(parseFrontmatterDomain(nestedWithSubDomainMd), null, 'nested sub-object domain under metadata must not match top-level metadata.domain');
+
+  const validMetaDomMd = `---\nname: meta-dom\ndescription: "Test meta domain."\nmetadata:\n  version: "1.0"\n  # comment line\n\n  domain: "deploy"\n---\n`;
+  assert.equal(parseFrontmatterDomain(validMetaDomMd), 'deploy');
+  assert.equal(parseFrontmatterDomain('---\nname: xdom\nx-domain: sec\nmetadata:\n  domain: deploy\n---\n'), 'sec');
+
+  // Worst-case ReDoS stress sample: 30 deeply indented lines under metadata with ZERO `domain:` anywhere, under 2s hard timeout
+  const noDomainLines = Array.from({ length: 30 }, (_, i) => `        - name: VAR_${i}\n          description: "Nested description ${i}"`).join('\n');
+  const worstCaseRedosMd = `---\nname: heavy-meta\ndescription: "Test no-domain worst-case ReDoS."\nmetadata:\n  version: 0.88.2 # comment\n  openclaw:\n    requires:\n      bins:\n        - tool\n    envVars:\n${noDomainLines}\n---\n# Body\n`;
+  const redosFixtureFile = path.join(tmp, 'redos-no-domain.md');
+  fs.writeFileSync(redosFixtureFile, worstCaseRedosMd, 'utf8');
+  const redosOut = execFileSync(
+    'node',
+    [
+      '-e',
+      `import fs from 'node:fs'; import { parseFrontmatterDomain } from ${JSON.stringify(new URL('../src/index.mjs', import.meta.url).href)}; console.log(JSON.stringify(parseFrontmatterDomain(fs.readFileSync(process.argv[1], 'utf8'))));`,
+      redosFixtureFile,
+    ],
+    { encoding: 'utf8', timeout: 2000 }
+  ).trim();
+  assert.equal(JSON.parse(redosOut), null, 'worst-case no-domain metadata block must return null well within 2s hard timeout');
+
+  console.log('test_router.mjs PASSED (18/18)');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

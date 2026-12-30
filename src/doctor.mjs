@@ -17,6 +17,11 @@ import {
   parseDescription,
   resolveCatalogContext,
 } from './catalog.mjs';
+import {
+  auditHostContextBudget,
+  formatHostContextBudgetSection,
+  resolveHostBudgetContext,
+} from './context_budget.mjs';
 import { collectTieredSkillEntries, discoverMcpSchemaDir, realpathNative } from './discovery.mjs';
 import { findSkillUserPathLeaks, measureSkillMarkdown, stripFencedCodeBlocks } from './gate.mjs';
 
@@ -149,11 +154,27 @@ export function runDoctor(opts = {}) {
   const maxMcpTools = opts.maxMcpTools ?? 15;
   const maxMcpBytes = opts.maxMcpBytes ?? 12000;
 
+  const cwd = opts.cwd || process.cwd();
+  // Resolve host-budget & isolation scope FIRST so isolated fixtures never leak host skills or host mcp_config.json
+  const budgetCtx = resolveHostBudgetContext({ ...opts, cwd });
+  if (!budgetCtx.ok) {
+    return { exitCode: 1, error: budgetCtx.error };
+  }
+
+  const hasExplicitSkills = Boolean((opts.skillsDirs && opts.skillsDirs.length > 0) || opts.skillsDir);
+  const catalogOpts = {
+    ...opts,
+    cwd,
+    // In isolated fixture mode, never auto-probe live host mcp_config.json or live host skills unless explicitly passed
+    noMcp: Boolean(opts.noMcp) || (budgetCtx.isolated && typeof opts.mcpCfgPath !== 'string'),
+    disableSkillAutoDiscovery: Boolean(budgetCtx.isolated && !hasExplicitSkills),
+  };
+
   let ctx;
   let catalog;
   try {
-    ctx = resolveCatalogContext(opts);
-    catalog = buildLiveCatalog(opts);
+    ctx = resolveCatalogContext(catalogOpts);
+    catalog = buildLiveCatalog(catalogOpts);
   } catch (err) {
     return { exitCode: 1, error: err.message };
   }
@@ -161,7 +182,7 @@ export function runDoctor(opts = {}) {
   const schemaInfo = discoverMcpSchemaDir({
     mcpSchemaDir: opts.mcpSchemaDir,
     noMcp: Boolean(opts.noMcp),
-    explicitMcpCfg: typeof opts.mcpCfgPath === 'string',
+    explicitMcpCfg: typeof opts.mcpCfgPath === 'string' || budgetCtx.isolated,
     mcpCfgPath: ctx.mcpCfgPath,
     cwd: ctx.cwd,
   });
@@ -433,6 +454,21 @@ export function runDoctor(opts = {}) {
     }
   }
 
+  const hostContextBudget = budgetCtx.enabled
+    ? auditHostContextBudget({
+        budgetCtx: {
+          ...budgetCtx,
+          mcpSchemaDir: budgetCtx.mcpDisabled ? null : (budgetCtx.mcpSchemaDir || schemaInfo.path || null),
+        },
+        hotSkillDirs: ctx.skillDirs,
+        coldSkillDirs: ctx.coldSkillDirs,
+        standaloneMcps: enabledConfiguredMcps,
+      })
+    : null;
+  if (hostContextBudget && Array.isArray(hostContextBudget.warnings) && hostContextBudget.warnings.length > 0) {
+    warnings.push(...hostContextBudget.warnings);
+  }
+
   const suggestedOverridesObj = {};
   for (const c of crowdedList) {
     suggestedOverridesObj[c.name] = c.suggested_override;
@@ -475,6 +511,7 @@ export function runDoctor(opts = {}) {
         solo_missing_not_for_count: soloMissingNotFor.length,
       },
       mcp_schemas: mcpSchemas,
+      host_context_budget: hostContextBudget,
       findings,
       warnings,
       suggested_overrides: Object.keys(suggestedOverridesObj).length > 0
@@ -531,6 +568,10 @@ export function formatDoctorReport(res) {
     for (const ms of res.mcp_schemas) {
       lines.push(`| ${ms.server} | ${ms.tools_count} | ${ms.schema_bytes} | ~${ms.est_tokens} | ${ms.instructions_bytes}B |`);
     }
+  }
+
+  if (res.host_context_budget) {
+    lines.push(...formatHostContextBudgetSection(res.host_context_budget, { includeObservability: false }));
   }
 
   if (res.findings.length > 0) {

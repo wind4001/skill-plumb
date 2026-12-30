@@ -5,32 +5,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { extractShellSkillScripts, SKILL_ROOTS_PATTERN } from './shell_probe.mjs';
 
-const SKILL_PATH_GLOBAL_RE = /(?:(?:\.agents|\.claude|\.codex|\.gemini\/config)\/skills(?:-cold)?)\/([a-zA-Z0-9_-]+)\/([^\s"'`;|&]+)/gi;
+const SKILL_PATH_GLOBAL_RE = new RegExp(`(?:${SKILL_ROOTS_PATTERN})\\/([a-zA-Z0-9_-]+)\\/([^\\s"'\`;|&]+)`, 'gi');
 const MCP_ERROR_RE = /Encountered error in step execution|###\s*Error\b|Tool execution failed|MCP error\b|"isError"\s*:\s*true|^\s*Error:/im;
-const READ_CMD_RE = /^(?:cat|type|head|tail|less|more|sed|awk|grep|rg|findstr|get-content|gc|select-string|nl)\b/i;
-const NON_EXEC_CMD_RE = /^(?:cp|copy|copy-item|mv|move|move-item|rm|del|remove-item|ls|dir|get-childitem|git|chmod|attrib|icacls|stat|test-path)\b/i;
-const EXEC_RUNNER_RE = /\b(?:node|node\.exe|python|python3|py|bash|sh|pwsh|powershell|npx|bun|deno)\b/i;
 
 function classifyMcpStatus(hasOutput, outContent) {
   if (!hasOutput || !outContent || !outContent.trim()) return 'unknown';
   if (MCP_ERROR_RE.test(outContent)) return 'error';
   return 'ok';
-}
-
-function extractShellSegment(text, matchIdx) {
-  const before = text.slice(0, matchIdx);
-  const sepIdx = Math.max(
-    before.lastIndexOf(';'),
-    before.lastIndexOf('&&'),
-    before.lastIndexOf('||'),
-    before.lastIndexOf('|'),
-    before.lastIndexOf('\n')
-  );
-  const start = sepIdx >= 0
-    ? sepIdx + (before.slice(sepIdx, sepIdx + 2) === '&&' || before.slice(sepIdx, sepIdx + 2) === '||' ? 2 : 1)
-    : 0;
-  return before.slice(start).trim();
 }
 
 function collectNormalizedStrings(val, out = []) {
@@ -100,7 +83,7 @@ export const codexAdapter = {
     return { files, skipped };
   },
 
-  parseFile(filePath, cutoffMs = 0) {
+  parseFile(filePath, cutoffMs = 0, _parseOpts = {}) {
     let raw;
     try {
       raw = fs.readFileSync(filePath, 'utf8');
@@ -281,8 +264,8 @@ export const codexAdapter = {
           pendingDevSignals.push(callTsMs);
         }
 
+        const isShellCall = /exec|shell|bash|run|command/i.test(fnName);
         SKILL_PATH_GLOBAL_RE.lastIndex = 0;
-        const execMatches = [];
         for (const m of normalizedText.matchAll(SKILL_PATH_GLOBAL_RE)) {
           const sk = m[1];
           const rel = m[2];
@@ -291,26 +274,21 @@ export const codexAdapter = {
             else pendingSkillReads.push({ skill: sk, callTsMs });
           } else if (/^references\//i.test(rel)) {
             pendingRefReads.push({ skill: sk, callTsMs });
-          } else if (/^(?:scripts\/|verify_)/i.test(rel)) {
-            if (/exec|shell|bash|run|command/i.test(fnName)) {
-              const seg = extractShellSegment(normalizedText, m.index);
-              if (READ_CMD_RE.test(seg)) {
-                pendingSrcReads.push({ skill: sk, callTsMs });
-              } else if (NON_EXEC_CMD_RE.test(seg)) {
-                continue;
-              } else if (!/^verify_/i.test(rel) && EXEC_RUNNER_RE.test(seg)) {
-                execMatches.push(sk);
-              }
-            } else if (/read|view|cat|open/i.test(fnName)) {
-              pendingSrcReads.push({ skill: sk, callTsMs });
-            }
+          } else if (!isShellCall && /^(?:scripts\/|verify_)/i.test(rel) && /read|view|cat|open/i.test(fnName)) {
+            pendingSrcReads.push({ skill: sk, callTsMs });
           }
         }
-        if (execMatches.length === 1) {
-          pendingProbes.push({ skill: execMatches[0], callId, callTsMs, ambiguousMulti: false });
-        } else if (execMatches.length > 1) {
-          for (const sk of execMatches) {
-            pendingProbes.push({ skill: sk, callId: null, callTsMs, ambiguousMulti: true });
+        if (isShellCall) {
+          const { execMatches, srcReadSkills } = extractShellSkillScripts(normalizedText);
+          for (const sk of srcReadSkills) {
+            pendingSrcReads.push({ skill: sk, callTsMs });
+          }
+          if (execMatches.length === 1) {
+            pendingProbes.push({ skill: execMatches[0], callId, callTsMs, ambiguousMulti: false });
+          } else if (execMatches.length > 1) {
+            for (const sk of execMatches) {
+              pendingProbes.push({ skill: sk, callId: null, callTsMs, ambiguousMulti: true });
+            }
           }
         }
       }
@@ -374,6 +352,7 @@ export const codexAdapter = {
         isSubagent,
         isResumed: hasSessionMeta ? isResumed : null,
         skillsRead: [...skillsRead],
+        pluginSkillsRead: [],
         refReadSkills: [...refReadSkills],
         scriptSourceReadSkills: [...scriptSourceReadSkills],
         inspectCalls,
